@@ -24,6 +24,12 @@ from loomy2api.pool import AccountPool, PoolError
 from tests.support import make_config
 
 
+def pick_name(pool):
+    acc = pool.acquire()
+    pool.release(acc)
+    return acc.name
+
+
 class TestSessionModelV2(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -55,7 +61,7 @@ class TestSessionModelV2(unittest.TestCase):
         ], strategy="round_robin")
         self.assertTrue(pool.get("loomy-3147").session_valid)
         self.assertTrue(pool.get("loomy-3147").session_stale)   # TTL 过了，仅展示
-        names = {pool.acquire().name for _ in range(4)}
+        names = {pick_name(pool) for _ in range(4)}
         self.assertEqual(names, {"loomy-3147", "loomy-7280"})   # 正常轮换
 
     def test_expired_ttl_account_is_usable_even_when_alone(self):

@@ -42,8 +42,8 @@ class TestGradedCooldown(CooldownTestCase):
     def test_429_soft_cools_and_records_model(self):
         acc = self._acc()
         self.pool.report_failure(acc, 429, "rate limited", model="deepseek-v4-flash-0731")
-        self.assertGreater(acc.cooldown_until, time.time())
-        self.assertEqual(acc.cool_kind, "soft")
+        self.assertEqual(acc.cooldown_until, 0)
+        self.assertTrue(acc.healthy_for_model("spark-x"))
         self.assertTrue(acc.model_cooled("deepseek-v4-flash-0731"))
         # 模型级限流不该把账号整个打死（换模型还能用）
         self.assertFalse(acc.model_cooled("spark-x"))

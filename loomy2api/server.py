@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import hashlib
 import hmac
 import json
@@ -21,9 +22,9 @@ from . import constants as C
 from . import anthropic as anth
 from .httpc import ClientGone
 from .panel import Panel
-from .pool import AccountPool, PoolError
+from .pool import AccountPool, PoolError, RateLimited, retry_deadline
 from .routing import session_key
-from .upstream import ModelGateway, UpstreamError, sse_usage, human_usage
+from .upstream import ModelGateway, UpstreamError, human_usage, extract_usage
 from .usage import UsageLedger
 
 __all__ = ["Gateway", "serve"]
@@ -102,6 +103,210 @@ def _msg_text(msg):
             if isinstance(fn.get('arguments'), str):
                 parts.append(fn['arguments'])
     return ''.join(parts)
+
+
+def _msg_shape(messages):
+    """Content-free structure of a chat request, for the request log.
+
+    Two flags catch the Responses→chat conversion defects seen in
+    production (2026-12-16): ``split`` = a text-only assistant message sitting
+    right before an assistant tool_call (one turn rendered as two messages),
+    ``orphan`` = a tool result whose predecessor is neither the assistant
+    message that issued it nor another tool result. No text is ever included.
+    """
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    split = orphan = 0
+    for i, m in enumerate(msgs):
+        nxt = msgs[i + 1] if i + 1 < len(msgs) else {}
+        if (m.get('role') == 'assistant' and not m.get('tool_calls')
+                and nxt.get('role') == 'assistant' and nxt.get('tool_calls')):
+            split += 1
+        if m.get('role') == 'tool':
+            prev = msgs[i - 1] if i else {}
+            if not (prev.get('role') == 'tool'
+                    or (prev.get('role') == 'assistant' and prev.get('tool_calls'))):
+                orphan += 1
+    return f"msgs={len(msgs)} split={split} orphan={orphan}"
+
+
+def _empty_content(content) -> bool:
+    """True when a message carries nothing: null/blank text, or a parts list
+    whose text parts are all blank and that has no non-text part."""
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                return False
+            if part.get('type') != 'text':
+                return False                         # image / file / audio: not empty
+            if str(part.get('text') or '').strip():
+                return False
+        return True
+    return False
+
+
+def _drop_empty_users(messages):
+    """Remove user messages with empty content; returns (messages, dropped).
+
+    New API's Responses→Chat converter turns every replayed ``reasoning`` item
+    into ``{"role":"user","content":""}`` (no ``reasoning`` case in its
+    ``to_oai_chat_req.go``), and the Loomy upstream rejects an empty user
+    message with HTTP 400 "请求有误" (verified 2026-12-17 with a direct probe).
+    Only ``user`` messages are touched: an assistant with ``content: null`` and
+    tool_calls is valid Chat Completions and must stay. Never empties a request.
+    """
+    kept = []
+    dropped = 0
+    for m in messages or []:
+        if isinstance(m, dict) and m.get('role') == 'user' and _empty_content(m.get('content')):
+            dropped += 1
+            continue
+        kept.append(m)
+    if not kept and messages:
+        return list(messages), 0
+    return kept, dropped
+
+
+def _merge_split_assistants(messages):
+    """Repair the legacy mis-order ``a+t, a, t``: assistant tool-call message
+    (no content) → assistant text message → tool result.
+
+    loomy2api used to emit ``function_call.done`` before ``message.done``, so
+    Codex replayed "call, text, result"; New API's Responses→Chat converter
+    keeps input order and renders that as two assistant messages with the text
+    sandwiched between the call and its result — invalid Chat Completions that
+    the model reads as "talk, then the result arrives by itself". Move the text
+    into the tool-call message's content. Only this exact sandwich is touched;
+    input dicts are not mutated. Returns ``(messages, merged)``.
+    """
+    msgs = list(messages or [])
+    out = []
+    merged = 0
+    i = 0
+    while i < len(msgs):
+        m = msgs[i]
+        n = msgs[i + 1] if i + 1 < len(msgs) else None
+        o = msgs[i + 2] if i + 2 < len(msgs) else None
+        if (isinstance(m, dict) and isinstance(n, dict) and isinstance(o, dict)
+                and m.get('role') == 'assistant' and m.get('tool_calls')
+                and _empty_content(m.get('content'))
+                and n.get('role') == 'assistant' and not n.get('tool_calls')
+                and not _empty_content(n.get('content'))
+                and o.get('role') == 'tool'):
+            out.append(dict(m, content=n['content']))
+            merged += 1
+            i += 2
+            continue
+        out.append(m)
+        i += 1
+    return out, merged
+
+
+def _merge_responses_history(messages):
+    """Restore one Chat assistant turn from adjacent Responses output items.
+
+    Text can precede or follow the calls. Only fold a complete group with
+    unambiguous IDs, keeping parallel results in the order received.
+    """
+    out = []
+    i = 0
+    while i < len(messages):
+        if messages[i]['role'] != 'assistant':
+            out.append(messages[i])
+            i += 1
+            continue
+        start = i
+        while i < len(messages) and messages[i]['role'] == 'assistant':
+            i += 1
+        assistants = messages[start:i]
+        first_result = i
+        while i < len(messages) and messages[i]['role'] == 'tool':
+            i += 1
+        results = messages[first_result:i]
+        calls = [c for m in assistants for c in m.get('tool_calls', [])]
+        texts = [m['content'] for m in assistants if not m.get('tool_calls')]
+        ids = [c['id'] for c in calls]
+        returned = [m['tool_call_id'] for m in results]
+        if (len(assistants) > 1 and calls and len(texts) <= 1
+                and len(ids) == len(returned)
+                and all(isinstance(k, str) and k.strip() for k in ids + returned)
+                and len(set(ids)) == len(ids) and set(ids) == set(returned)):
+            out.append({'role': 'assistant', 'content': texts[0] if texts else None,
+                        'tool_calls': calls})
+            out.extend(results)
+        else:
+            out.extend(messages[start:i])
+    return out
+
+
+def _finish_tools(obj):
+    """``(finish_reason, tool_call_count)`` of a non-stream chat completion."""
+    ch = ((obj or {}).get("choices") or [{}])[0]
+    msg = ch.get("message") or ch.get("delta") or {}
+    return ch.get("finish_reason") or "", len(msg.get("tool_calls") or [])
+
+
+def _anth_shape(req):
+    """Content-free structure of an Anthropic ``/v1/messages`` request as it
+    arrived — i.e. what the caller (New API) sent, before this gateway's own
+    conversion. Per message ``role[blocks]`` with T=text, U=tool_use,
+    R=tool_result, K=thinking, I=image. Flags check the invariants the chat conversion
+    relies on: ``missing_results`` (a tool_use never answered by a
+    tool_result), ``mismatched`` (a tool_result whose id matches nothing),
+    ``mixed_user`` (text in the same user message as tool_result — the chat
+    conversion emits that text *before* the results), ``consecutive`` (same
+    role twice in a row, which Anthropic forbids).
+    """
+    msgs = [m for m in (req.get('messages') or []) if isinstance(m, dict)]
+    short = {'text': 'T', 'tool_use': 'U', 'tool_result': 'R', 'thinking': 'K',
+             'image': 'I'}
+    toks = []
+    missing = mismatched = mixed = consecutive = 0
+    pending: set = set()
+    prev_role = None
+    for m in msgs:
+        role = str(m.get('role') or '?')[0]
+        # A new assistant turn while earlier tool_uses are still unanswered:
+        # those results never arrived. (Checked before this message registers
+        # its own tool_uses.)
+        if role == 'a' and pending:
+            missing += len(pending)
+            pending = set()
+        content = m.get('content')
+        if isinstance(content, str):
+            kinds = ['T']
+        else:
+            kinds = []
+            for b in content or []:
+                k = short.get(b.get('type'), '?') if isinstance(b, dict) else '?'
+                kinds.append(k)
+                if k == 'U':
+                    pending.add(b.get('id'))
+                elif k == 'R':
+                    tid = b.get('tool_use_id')
+                    if tid in pending:
+                        pending.discard(tid)
+                    else:
+                        mismatched += 1
+        if role == 'u' and 'R' in kinds and 'T' in kinds:
+            mixed += 1
+        if prev_role == role:
+            consecutive += 1
+        prev_role = role
+        toks.append(f"{role}[{''.join(kinds) or '-'}]")
+    missing += len(pending)
+    shape = ','.join(toks)
+    if len(shape) > 240:
+        shape = '…' + shape[-240:].lstrip(',')
+    system = req.get('system')
+    sys_chars = (len(system) if isinstance(system, str) else
+                 sum(len(str(b.get('text') or '')) for b in (system or []) if isinstance(b, dict)))
+    return (f"anth_msgs={len(toks)} system_chars={sys_chars} "
+            f"missing_results={missing} mismatched={mismatched} "
+            f"mixed_user={mixed} consecutive={consecutive} anth={shape}")
 
 def _estimate_tokens(messages, tools):
     total = 0
@@ -182,7 +387,12 @@ def _compress_messages(messages, tools, context_length, max_output, threshold=0.
     for m in messages:
         if not isinstance(m, dict) or m.get('role') == 'system':
             continue
-        if m.get('role') == 'user' and current:
+        # A bare continuation depends on the preceding tool result. Keep the
+        # pair together when it fits, even with an oversized output reserve.
+        continuation = (m.get('role') == 'user' and tools and _resume_message(m)
+                        and any(x.get('role') == 'tool' for x in current)
+                        and _estimate_tokens(system + current + [m], tools) <= goal)
+        if m.get('role') == 'user' and current and not continuation:
             blocks.append(current)
             current = [m]
         elif current:
@@ -223,7 +433,7 @@ def _security_headers(cfg) -> Dict[str, str]:
     return {
         "Content-Security-Policy": (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: https://open.weixin.qq.com; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
@@ -603,6 +813,155 @@ def _rate_backoff(gw, acc_name: str, model: str, hits: int) -> bool:
     return True
 
 
+def _bj_time(epoch=None):
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch,
+                                  timezone(timedelta(hours=8))).isoformat(timespec='milliseconds')
+
+
+def _trace_id(value):
+    return value if re.fullmatch(r'[a-zA-Z0-9_.:-]{1,96}', value or '') else '-'
+
+
+def _rate_detail(data, headers):
+    # Only emit recognised phrases, never upstream free text, credentials or prompts.
+    try:
+        obj = json.loads(data)
+        err = obj.get('error', obj) if isinstance(obj, dict) else obj
+        if isinstance(err, dict):
+            # Generic 429 envelope fields are not specific quota signals.
+            fields = [str(err.get(k, '')) for k in ('type','code','message','msg')]
+            text = ' '.join(v for i,v in enumerate(fields) if i >= 2 or v.strip().lower() not in
+                            ('rate_limit_error','rate_limit','rate_limit_exceeded','rate_limited'))
+        else:
+            text = str(err)
+    except (ValueError, RecursionError):
+        text = data.decode('utf8', 'replace')
+    matches = re.findall(r'tokens? per minute|requests? per minute|concurrenc[y]|concurrent|too many requests|rate limit(?: exceeded)?|insufficient[_ ]quota|overloaded|server busy|service busy|model busy|slow down|(?<![a-z])(?:tpm|rpm)(?![a-z])|频率|频次|配额|限额|速率|rate_limit|rate-limit|每秒|超限|quota|too frequent|throttl|并发|请求频繁|请求过于频繁|余额不足|额度不足|限流|繁忙|每分钟', text.lower())
+    fields = []
+    for key in ('x-ratelimit-limit-requests','x-ratelimit-remaining-requests','x-ratelimit-limit-tokens','x-ratelimit-remaining-tokens','x-ratelimit-reset-requests','x-ratelimit-reset-tokens'):
+        value = headers.get(key, '')
+        if re.fullmatch(r'[0-9.smhd]{1,20}', value):
+            fields.append(f'{key}={value}')
+    return 'reason=' + (','.join(dict.fromkeys(matches)) or 'unknown') + ' ' + ' '.join(fields)
+
+
+def _busy_only(detail, headers):
+    reasons = set(detail.split('reason=', 1)[1].split(' x-ratelimit-', 1)[0].strip().split(','))
+    busy = {'繁忙', 'overloaded', 'server busy', 'service busy', 'model busy'}
+    return (bool(reasons & busy) and reasons <= busy | {'too many requests'}
+            and not any(str(k).lower().startswith('x-ratelimit-remaining') and str(v).strip() == '0'
+                        for k,v in headers.items()))
+
+
+def _resume_message(msg):
+    return bool(re.fullmatch(r'(?:请?继续(?:执行|处理)?|continue)[。.!！]?',
+                             str(msg.get('content')).strip(), re.I))
+
+
+class _ResponsesWriter:
+    """A single lock orders SSE frames, lazy HTTP headers and terminal errors."""
+
+    def __init__(self, handler, response, interval):
+        self.handler = handler
+        self.response = response
+        self.interval = interval
+        self.lock = threading.RLock()
+        self.closed = threading.Event()
+        self.last = time.monotonic()
+        self.sequence = 0
+        self.items = {}
+        self.sock = None
+        self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.closed.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=1)
+
+    def _heartbeat(self):
+        while not self.closed.wait(max(0, self.last + self.interval - time.monotonic())):
+            with self.lock:
+                if self.closed.is_set() or time.monotonic() - self.last < self.interval:
+                    continue
+                if self.handler._client_gone():
+                    self._disconnect()
+                    return
+                if not self.sequence:
+                    self.ensure_started()
+                else:
+                    # New API forwards data frames but filters SSE comments.
+                    self.emit("response.in_progress", {"response": self.response})
+
+    def _disconnect(self):
+        self.closed.set()
+        self.handler.close_connection = True
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def ensure_started(self):
+        with self.lock:
+            if self.closed.is_set():
+                return False
+            if self.sequence:
+                return True
+            h = self.handler
+            try:
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Cache-Control", "no-cache")
+                h.send_header("X-Accel-Buffering", "no")
+                h.send_header("Connection", "close")
+                h.end_headers()
+                h.close_connection = True
+                return self.emit("response.created", {"response": self.response})
+            except OSError:
+                self._disconnect()
+                return False
+
+    def fail(self, message, retry_after=None):
+        with self.lock:
+            if self.closed.is_set():
+                return
+            error = {"message": message, "type": "upstream_error", "code": 502}
+            if retry_after:
+                error.update(type="rate_limit_error", code="rate_limit_exceeded", retry_after=retry_after)
+            if not self.sequence:
+                self.closed.set()
+                self.handler._json(429 if retry_after else 502, {"error": error},
+                                   {"Retry-After": retry_after} if retry_after else None)
+            else:
+                if not retry_after:
+                    error["code"] = "server_error"
+                self.emit("response.failed", {"response": dict(self.response, status="failed", error=error)})
+
+    def emit(self, name, payload):
+        with self.lock:
+            if self.closed.is_set():
+                return False
+            payload.update(type=name, sequence_number=self.sequence)
+            if name == "response.output_item.done":
+                self.items[payload["output_index"]] = payload["item"]
+            try:
+                data = json.dumps(payload, ensure_ascii=False)
+                self.handler.wfile.write(f"event: {name}\ndata: {data}\n\n".encode())
+                self.handler.wfile.flush()
+            except OSError:
+                self._disconnect()
+                return False
+            self.sequence += 1
+            self.last = time.monotonic()
+            if name in ("response.completed", "response.failed", "response.incomplete", "error"):
+                self.closed.set()
+            return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "loomy2api"
@@ -649,7 +1008,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                           # noqa: BLE001
                 pass
 
-    def _error(self, status: int, message: str, kind: str = "invalid_request_error") -> None:
+    def _error(self, status: int, message: str, kind: str = "invalid_request_error",
+               *, quiet: bool = False) -> None:
         # Drain any unread request body and close the connection: on Windows an
         # abort (RST) rather than a clean error surfaces otherwise when we
         # reject before reading the payload (e.g. a 401 from the API-key gate).
@@ -661,12 +1021,15 @@ class Handler(BaseHTTPRequestHandler):
             payload["request_id"] = rid
         # 被拒的请求也要留痕：之前只有响应里有，日志里查不到，
         # 排障时看不到「谁在打、为什么被拒」。带 req id，能对上号。
-        try:
-            self.gateway.log(
-                f"{self.command} {self._path()} → {status} {message}",
-                level=("ERROR" if status >= 500 else "WARN"))
-        except Exception:                               # noqa: BLE001
-            pass
+        # quiet=True 只给无凭证的 GET/HEAD 探测（见 _authorized）：那类请求
+        # 没有可排障的信息，CF/nginx 访问日志里也有，不值得刷进网关日志。
+        if not quiet:
+            try:
+                self.gateway.log(
+                    f"{self.command} {self._path()} → {status} {message}",
+                    level=("ERROR" if status >= 500 else "WARN"))
+            except Exception:                           # noqa: BLE001
+                pass
         self._json(status, {"error": payload})
 
     # -- chunked 保活：防 Cloudflare 60~100s 504 -------------------------
@@ -726,7 +1089,7 @@ class Handler(BaseHTTPRequestHandler):
         用途：首块等待与流中断保活。2026-12-06 实测：6K prompt 的首字
         在好账号上约 10s，32K prompt 的首字超 30s；Cloudflare 约 60~100s
         无字节就 504，qoder 约 60s 断开。直通流式路发头后不再静默等，
-        每 15s 一个 ``: ping`` 注释（SSE 客户端直接忽略），budget 秒内
+        每个心跳周期一个 ``: ping`` 注释（SSE 客户端直接忽略），budget 秒内
         没数据抛 TimeoutError，返回 ``b""`` 表示上游 EOF。客户端已断开
         时抛 ConnectionResetError，调用方按“客户端已断开”收尾。
 
@@ -737,15 +1100,18 @@ class Handler(BaseHTTPRequestHandler):
         刻已进缓冲的数据会丢——2026-12-06 实测，15 字节的 chunk1 在
         0.5s 超时读里丢了，后续读再也拿不到它。所以这里只在「缓冲里有
         数据（peek 非阻塞判断）或 select 说 socket 可读」时才调
-        ``resp.read()``，socket 超时全程保持 ``budget``（只防真死流），
+        ``resp.read1()``，socket 超时不超过 ``budget``（只防真死流），
         绝不用短时限去轮询。
         """
         gw = self.gateway
-        deadline = time.time() + budget
+        deadline = time.monotonic() + budget
         sock = gw.models_client.live_socket(conn, resp)
         # socket 超时改成 budget：读块只在有数据时发生，超时即真死流。
         gw.models_client.set_stream_timeout(conn, budget, resp)
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"上游 {budget:.2f}s 无数据")
             if sock is not None:
                 # 缓冲里已有数据（上游一次发得多时 BufferedReader 会把
                 # 多余字节留在缓冲里，select 看不到它们）：直接读。
@@ -756,30 +1122,33 @@ class Handler(BaseHTTPRequestHandler):
                     has_buffered = False
                 finally:
                     try:
-                        sock.settimeout(budget)
+                        sock.settimeout(remaining)
                     except Exception:               # noqa: BLE001
                         pass
                 if has_buffered:
-                    return resp.read(4096)
+                    return resp.read1(4096)
                 # 缓冲为空：select 等 socket 数据，ping_interval 一到就保活。
                 try:
-                    r, _, _ = select.select([sock], [], [], ping_interval)
+                    r, _, _ = select.select([sock], [], [], min(remaining, ping_interval))
                 except Exception:                   # noqa: BLE001
                     r = []
                 if r:
-                    return resp.read(4096)
+                    sock.settimeout(max(0.001, deadline - time.monotonic()))
+                    return resp.read1(4096)
             else:
                 # 拿不到 socket（极少见）：退化成带 budget 超时的直接读。
                 # 读超时即流已死，直接报超时，不重试（重试会撞上 CPython
                 # 的 reader 毒化：超时后每次读都抛 OSError）。
                 try:
-                    return resp.read(4096)
+                    return resp.read1(4096)
                 except (TimeoutError, OSError) as exc:
                     raise TimeoutError(f"上游 {budget:.0f}s 无数据") from exc
             if self._client_gone():
                 raise ConnectionResetError("client disconnected")
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 raise TimeoutError(f"上游 {budget:.0f}s 无数据")
+            if getattr(self, '_responses_heartbeat', False):
+                continue  # Responses has an independent, serialized writer.
             try:
                 self.wfile.write(b": ping\n\n")
                 self.wfile.flush()
@@ -981,15 +1350,24 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/panel/") and panel_pw:
             if _secret_equal(token, panel_pw):
                 return True
+        # 无凭证的 GET/HEAD 是浏览器/扫描器/未登录面板轮询的探测，不是排障对象：
+        # 2026-12-16 线上一天 favicon.ico 86 次、/api/panel/state 41 次、
+        # .git/.svn/.hg 扫描 ~10 次，每次 [auth] 拒绝 + → 401 两行，全是噪音。
+        # 带了（错误）凭证的请求、以及任何 POST 仍然照旧留痕——那是客户端配置
+        # 问题或猜 key，需要看见。响应本身不变，只是不写日志。
+        quiet = source == "none" and self.command in ("GET", "HEAD")
         if path.startswith("/api/panel/"):
-            self.gateway.log(f"[auth] 面板拒绝 {self.command} {self.path}")
+            if not quiet:
+                self.gateway.log(f"[auth] 面板拒绝 {self.command} {self.path}")
             self._error(401, "请先登录面板 / panel login required",
-                        "panel_auth_required")
+                        "panel_auth_required", quiet=quiet)
             return False
         # never log the secret itself — just enough to see what arrived
-        self.gateway.log(f"[auth] 拒绝 {self.command} {self.path} ← {source} "
-                         f"token={self._mask(token)}")
-        self._error(401, "无效的 API Key / invalid API key", "authentication_error")
+        if not quiet:
+            self.gateway.log(f"[auth] 拒绝 {self.command} {self.path} ← {source} "
+                             f"token={self._mask(token)}")
+        self._error(401, "无效的 API Key / invalid API key", "authentication_error",
+                    quiet=quiet)
         return False
 
     # --------------------------------------------- 面板登录（密码 → api key）
@@ -1047,6 +1425,10 @@ class Handler(BaseHTTPRequestHandler):
         日志里会出现 ``[req:xxxxxxxx]``，错误响应里回传同一个 ID ——
         客户端贴过来的报错能直接对上网关日志里那几行。
         """
+        # FIX: HTTP/1.1 keep-alive 下多个请求共用同一 Handler 实例，
+        # _body_read 必须每个请求重置：否则同一连接上的第二个请求被
+        # 误判为「body 已读过」→ 返回空 body → 400 messages/input 不能为空。
+        self._body_read = False
         rid = uuid.uuid4().hex[:8]
         self._req_id = rid
         try:
@@ -1126,7 +1508,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "restart_keys": list(
                                             self.gateway.cfg.RESTART_KEYS)})
             if path == "/favicon.ico":
-                return self._error(404, "no favicon")
+                return self._error(404, "no favicon", quiet=True)
             return self._error(404, f"未知路径 / unknown path: {self.path}")
         except PoolError as exc:
             return self._error(503, str(exc), "account_pool_error")
@@ -1138,6 +1520,11 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         if not self._authorized():
             return
+        # One arrival line per authenticated POST, raw path as the caller sent
+        # it: tells /v1/messages (Anthropic) from /v1/chat/completions and
+        # /v1/responses at a glance — the per-endpoint handlers only logged
+        # outcomes, so requests that never completed were invisible.
+        self.gateway.log(f"[req] POST {(self.path or '').split('?', 1)[0]}")
         try:
             if path == "/v1/chat/completions":
                 return self._chat()
@@ -1160,6 +1547,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, f"未知路径 / unknown path: {self.path}")
         except ValueError as exc:
             return self._error(400, str(exc))
+        except RateLimited as exc:
+            return self._json(429, {"error": {"message": str(exc), "type": "rate_limit_error"}},
+                              {"Retry-After": exc.retry_after})
         except PoolError as exc:
             return self._error(400, str(exc), "account_pool_error")
         except Exception as exc:                        # noqa: BLE001
@@ -1252,9 +1642,10 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self) -> None:
         gw = self.gateway
         accounts = gw.pool.accounts
+        healthy = len(gw.pool.usable(include_busy=True))
         return self._json(200, {
-            "status": "ok" if gw.pool.usable() else "degraded",
-            "healthy": len(gw.pool.usable()),
+            "status": "ok" if healthy else "degraded",
+            "healthy": healthy,
             "total": len(accounts),
             "service": "loomy2api",
             "name": "loomy2api",
@@ -1331,7 +1722,15 @@ class Handler(BaseHTTPRequestHandler):
     def _passthrough(self, suffix: str) -> None:
         gw = self.gateway
         raw = self._read_body()
-        acc = gw.pool.acquire()
+        model = (json.loads(raw.decode()) if raw else {}).get("model") or ""
+        acc = gw.pool.acquire(model=model, wait=30, cancelled=self._client_gone)
+        try:
+            return self._passthrough_reserved(suffix, raw, acc)
+        finally:
+            gw.pool.release(acc)
+
+    def _passthrough_reserved(self, suffix, raw, acc):
+        gw = self.gateway
         t0 = time.time()
         status, headers, data = gw.models_client.call(
             acc.session, suffix, json.loads(raw.decode("utf-8")) if raw else {},
@@ -1357,9 +1756,9 @@ class Handler(BaseHTTPRequestHandler):
             # 不至于把唯一账号打进 60s 短冷却。
             gw.pool.report_failure(acc, status,
                                    data[:200].decode("utf-8", "replace"),
-                                   model=req_model)
+                                   model=req_model, reset_at=retry_deadline(headers))
         else:
-            gw.pool.report_success(acc)
+            gw.pool.report_success(acc, model=req_model)
         gw.usage.record(account=acc.name, model=req_model or suffix,
             status=status, usage={} if points is None
             else {"points_consumed": int(points or 0)},
@@ -1377,6 +1776,29 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     # ---------------------------------------------------------- chat (core)
+
+    def _messages_limit(self, exc):
+        return self._json(429, {"type": "error", "error": {
+            "type": "rate_limit_error", "message": str(exc)}},
+            {"Retry-After": exc.retry_after})
+
+    def _read_rejection(self, conn, resp, acc, model):
+        from http.client import HTTPException
+        pool = self.gateway.pool
+        try:
+            if resp.status == 429:
+                pool.report_failure(acc, 429, "rate limited", model=model,
+                                    reset_at=retry_deadline(resp.headers))
+            try:
+                return resp.read()
+            except (OSError, HTTPException):
+                return json.dumps({"error": {"code": resp.status,
+                    "message": "upstream error"}}).encode()
+        finally:
+            try:
+                conn.close()
+            finally:
+                pool.release(acc)
 
     def _chat_stream_to_json(self, req: Dict[str, Any], extra: Dict[str, str],
                              model: str, skey: Optional[str] = None,
@@ -1402,6 +1824,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
                                       session_key_value=skey)
+            except RateLimited as exc:
+                return 429, json.dumps({"error": {"type": "rate_limit_error", "message": str(exc), "code": 429}}).encode()
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 break
@@ -1431,15 +1855,14 @@ class Handler(BaseHTTPRequestHandler):
                 last = (504, str(exc).encode("utf-8"))
                 continue
             if resp.status != 200:
-                data = resp.read()
-                conn.close()
-                gw.pool.release(acc)
+                data = self._read_rejection(conn, resp, acc, model)
                 last = (resp.status, data)
                 reason = data[:200].decode("utf-8", "replace")
                 gw.usage.record(account=acc.name, model=model, status=resp.status,
                                 latency=time.time() - started, kind="chat",
                                 error=reason, proxy=acc.proxy)
-                gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status != 429:
+                    gw.pool.report_failure(acc, resp.status, reason, model=model)
                 if resp.status == 429:
                     rate_hits += 1
                     if not _rate_backoff(gw, acc.name, model, rate_hits):
@@ -1674,6 +2097,19 @@ class Handler(BaseHTTPRequestHandler):
         elif req.get("reasoning_effort"):
             chat_req["reasoning_effort"] = req["reasoning_effort"]
 
+        # Shape of the converted chat request (roles only, no text): makes the
+        # split/orphan counts from the Responses→chat conversion visible per turn.
+        gw.log(f"[responses] in stream={bool(req.get('stream'))} tools={len(_chat_tools)} "
+               f"tc={chat_req.get('tool_choice', '-')} "
+               f"effort={_trace_id(chat_req.get('reasoning_effort'))} "
+               f"{_msg_shape(messages)}")
+        kept, dropped = _drop_empty_users(messages)
+        cleaned = _merge_responses_history(kept)
+        merged = len(kept) - len(cleaned)
+        if dropped or merged:
+            chat_req['messages'] = cleaned
+            gw.log(f"[responses] cleaned dropped_empty_user={dropped} "
+                   f"merged_split_assistant={merged} {_msg_shape(cleaned)}")
         self._maybe_compress(chat_req, model)
         if req.get("stream"):
             return self._responses_stream(chat_req, model, requested_raw)
@@ -1698,104 +2134,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses_stream(self, chat_req: Dict[str, Any], model: str,
                           requested: str = "") -> None:
-        """Responses 流式：上游 chat SSE 到一块，立刻翻成 Responses 事件发一块。
-
-        真流式，不再等整条聚合完才回放（旧的伪流式在长任务里让客户端
-        全程零字节，直到最后才爆发——和 chat 直通路 2026-12-06 的
-        119s 零字节 502 同款）。打开方式与 ``_chat_stream`` 一致：
-        响应头 20s 内不到就换账号；200 一到发 ``response.created``，
-        首块用心跳等满 120s；思考增量发 ``reasoning_summary_text.delta``，
-        正文增量发 ``output_text.delta``，最后发 ``response.completed``。
-        工具调用增量先攒着，结束前一次性发 function_call 事件（上游
-        发工具调用时本就是整块给的）。
-        """
+        """Keep the downstream alive even during DNS, upload and header waits."""
         gw = self.gateway
-        sreq = dict(chat_req)
-        sreq["stream"] = True
-        tried: list = []
-        conn = resp = None
-        acc = None
-        started = time.time()
-        first_chunk_at = None
-        idle = float(gw.cfg.get("stream_idle_timeout") or 120)
-        open_budget = _open_budget(
-            _estimate_tokens(chat_req.get("messages") or [],
-                             chat_req.get("tools")), gw.cfg)
-        ping_interval = float(gw.cfg.get("stream_ping_interval") or 15)
-        for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
-            try:
-                acc = gw.pool.acquire(exclude=tried, model=model)
-            except PoolError as exc:
-                gw.log(f"[warn] {exc}")
-                break
-            tried.append(acc.name)
-            try:
-                conn, resp = gw.models_client.stream_open(
-                    acc.session, "chat/completions", sreq, None,
-                    proxy=acc.proxy or None,
-                    timeout=idle, first_timeout=open_budget,
-                    write_timeout=min(open_budget, 60.0))
-            except Exception as exc:                    # noqa: BLE001
-                gw.pool.release(acc)
-                gw.log(f"[responses] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
-                gw.usage.record(account=acc.name, model=model, status=504,
-                                kind="responses", error=str(exc), stream=True,
-                                proxy=acc.proxy)
-                gw.pool.report_failure(acc, 504, str(exc), model=model,
-                                       network=True)
-                conn = resp = None
-                continue
-            if resp.status == 200:
-                break
-            data = resp.read()
-            conn.close()
-            reason = data[:200].decode("utf-8", "replace")
-            gw.pool.release(acc)
-            gw.pool.report_failure(acc, resp.status, reason, model=model)
-            if resp.status in self.ACCOUNT_FAULT:
-                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
-                       f" → 账号问题，换账号重试")
-            else:
-                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
-                       f" → 上游异常，换账号重试（不冷却该账号）")
-            conn = resp = None
-        if resp is None:
-            return self._json(502, {"error": {
-                "message": "所有账号都失败了 / all accounts failed",
-                "type": "upstream_error", "code": 502}})
-        if resp.status != 200:
-            data = resp.read()
-            conn.close()
-            gw.pool.release(acc)
-            try:
-                return self._json(resp.status, json.loads(data.decode("utf-8")))
-            except Exception:                           # noqa: BLE001
-                return self._error(resp.status, data[:500].decode("utf-8", "replace"),
-                                   "upstream_error")
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.close_connection = True
-
-        seq = [0]
-
-        def _evt(name: str, payload: dict) -> bool:
-            try:
-                self.wfile.write(
-                    f"event: {name}\ndata: ".encode("utf-8")
-                    + json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    + b"\n\n")
-                self.wfile.flush()
-                seq[0] += 1
-                return True
-            except (BrokenPipeError, ConnectionResetError,
-                    ConnectionAbortedError, TimeoutError):
-                self.close_connection = True
-                return False
-
         resp_obj: Dict[str, Any] = {
             "id": "resp_" + uuid.uuid4().hex[:24], "object": "response",
             "created_at": int(time.time()), "status": "in_progress",
@@ -1806,13 +2146,161 @@ class Handler(BaseHTTPRequestHandler):
                       "input_tokens_details": {"cached_tokens": 0},
                       "output_tokens_details": {"reasoning_tokens": 0}},
         }
-        if not _evt("response.created", {"response": resp_obj,
-                                         "sequence_number": seq[0]}):
-            gw.pool.release(acc)
+        writer = _ResponsesWriter(self, resp_obj, max(0.1, float(gw.cfg.get("stream_ping_interval") or 10)))
+        self._responses_heartbeat = True
+        begin = time.monotonic()
+        try:
+            gw.log(f"[responses] start={_bj_time()} model={_trace_id(model)} "
+                   f"cf_ray={_trace_id(self.headers.get('CF-Ray'))} request_id={_trace_id(self.headers.get('X-Request-ID'))}")
+            writer.start()
+            writer.deadline = time.monotonic() + 300
+            self._relay_responses(chat_req, model, requested, writer)
+        finally:
+            writer.stop()
+            self._responses_heartbeat = False
+            gw.log(f"[responses] end={_bj_time()} total={time.monotonic()-begin:.3f}s")
+
+    def _relay_responses(self, chat_req, model, requested, writer):
+        gw = self.gateway
+        sreq = dict(chat_req)
+        sreq["stream"] = True
+        tried: list = []
+        conn = resp = None
+        acc = None
+        started = time.time()
+        first_chunk_at = None
+        idle = float(gw.cfg.get("stream_idle_timeout") or 300)
+        open_budget = _open_budget(
+            _estimate_tokens(chat_req.get("messages") or [],
+                             chat_req.get("tools")), gw.cfg)
+        ping_interval = writer.interval
+        attempts = int(gw.cfg.get("max_retries") or 0) + 1
+        deadline = writer.deadline
+        busy_hits = 0
+        retried_rate = False
+        attempt = 0
+        while attempt < attempts:
+            attempt += 1
+            queued = time.monotonic()
+            if writer.closed.is_set() or self._client_gone():
+                return
             try:
+                acc = gw.pool.acquire(exclude=tried, model=model, wait=max(0, deadline-queued),
+                                      cancelled=lambda: writer.closed.is_set() or self._client_gone())
+            except RateLimited as exc:
+                gw.log(f"[responses] local_429={_bj_time()} wait={time.monotonic()-queued:.3f}s retry_after={exc.retry_after}s")
+                return writer.fail(str(exc), exc.retry_after)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                break
+            tried.append(acc.name)
+            try:
+                sent = time.monotonic()
+                gw.log(f"[responses] send={_bj_time()} attempt={attempt} queue={sent-queued:.3f}s")
+                conn, resp = gw.models_client.stream_open(
+                    acc.session, "chat/completions", sreq, None,
+                    proxy=acc.proxy or None,
+                    timeout=idle, first_timeout=open_budget,
+                    heartbeat=lambda: not writer.closed.is_set(), ping_interval=ping_interval,
+                    write_timeout=min(open_budget, 60.0))
+            except Exception as exc:                    # noqa: BLE001
+                gw.pool.release(acc)
+                if writer.closed.is_set():
+                    return
+                gw.log(f"[responses] {acc.name} {model} stream 连接异常：{exc} → 换账号重试")
+                gw.usage.record(account=acc.name, model=model, status=504,
+                                kind="responses", error=str(exc), stream=True,
+                                proxy=acc.proxy)
+                gw.pool.report_failure(acc, 504, str(exc), model=model,
+                                       network=True)
+                conn = resp = None
+                continue
+            if resp.status == 200:
+                break
+            try:
+                reset = retry_deadline(resp.headers)
+                if resp.status == 429:
+                    received = time.time()
+                    elapsed = time.monotonic() - sent
+                    try:
+                        gw.models_client.set_stream_timeout(conn, 1, resp)
+                        data = resp.read1(4096)
+                    except Exception:
+                        data = b''
+                    detail = _rate_detail(data, resp.headers)
+                    busy = _busy_only(detail, resp.headers) and not reset
+                    if busy:
+                        busy_hits += 1
+                        # Only an uninterrupted run of three busy replies can earn a fourth try.
+                        if busy_hits == attempt == 3:
+                            attempts = max(attempts, 4)
+                        delay = (random.uniform(12, 20) if busy_hits >= 3 else
+                                 random.uniform(3, 5) * busy_hits)
+                        until = time.time() + delay
+                    else:
+                        gw.pool.report_failure(acc, 429, 'rate limited', model=model, reset_at=reset)
+                        until = acc.model_cooldowns.get(model, {}).get('until', received)
+                    recent = [e for e in gw.usage.recent(gw.usage.max_entries, account=acc.name, model=model)
+                              if e['ts'] >= int(received)-59]
+                    tokens = sum(e.get('prompt_tokens', 0)+e.get('completion_tokens', 0) for e in recent)
+                    remaining = until-time.time()
+                    limit = RateLimited(remaining)
+                    retry = (((busy_hits < 3 or busy_hits == attempt == 3) if busy else not retried_rate) and attempt < attempts and remaining < deadline-time.monotonic()
+                             and 'insufficient' not in detail and '余额不足' not in detail and '额度不足' not in detail)
+                    gw.log(f"[responses] upstream_429={_bj_time(received)} upstream={elapsed:.3f}s "
+                           f"model={_trace_id(model)} policy={'busy' if busy else 'cooldown'} resume={_bj_time(until)} retry={retry} "
+                           f"retry_after={_bj_time(reset) if reset else '-'} upstream_id={_trace_id(resp.headers.get('X-Request-ID') or resp.headers.get('CF-Ray'))} "
+                           f"prior60s={len(recent)} known_tokens={tokens} {detail}")
+                    diagnostic = "上游繁忙" if busy else str(limit)
+                    gw.usage.record(account=acc.name, model=model, status=429,
+                                    kind="responses", stream=True, error=f"{diagnostic} {detail}",
+                                    latency=elapsed, proxy=acc.proxy)
+                    if not retry:
+                        message = '上游服务繁忙，请稍后重试' if busy else str(limit)
+                        return writer.fail(message, limit.retry_after)
+                    # Re-enter the pool only after releasing the lease. Honour the
+                    # original account's deadline even when other accounts exist.
+                    retried_rate = retried_rate or not busy
+                    tried.pop()
+                else:
+                    try:
+                        data = resp.read(4096)
+                    except OSError:
+                        data = b"upstream error"
+                    reason = data[:200].decode("utf-8", "replace")
+                    gw.pool.report_failure(acc, resp.status, reason, model=model, reset_at=reset)
+            finally:
+                gw.pool.release(acc)
+                resp.close()
                 conn.close()
-            except Exception:                           # noqa: BLE001
-                pass
+            if resp.status == 429:
+                conn = resp = None
+                while (delay := until - time.time()) > 0:
+                    if writer.closed.wait(min(delay, 0.5)) or self._client_gone():
+                        return
+                if time.monotonic() >= deadline:
+                    return writer.fail(str(limit), 1)
+                gw.log(f"[responses] retry={_bj_time()} waited={time.time()-received:.3f}s")
+                continue
+            if resp.status in self.ACCOUNT_FAULT:
+                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
+                       f" → 账号问题，换账号重试")
+            else:
+                gw.log(f"[responses] {acc.name} {model} stream http={resp.status}"
+                       f" → 上游异常，换账号重试（不冷却该账号）")
+            conn = resp = None
+        if resp is None:
+            writer.fail("所有账号都失败了 / all accounts failed")
+            return
+        resp_obj = writer.response
+        completed_items = writer.items
+        offset = len(completed_items)
+        _evt = writer.emit
+        writer.sock = gw.models_client.live_socket(conn, resp)
+        if not writer.ensure_started():
+            gw.pool.release(acc)
+            resp.close()
+            conn.close()
             return
 
         content_parts: list = []
@@ -1820,9 +2308,7 @@ class Handler(BaseHTTPRequestHandler):
         tools: Dict[int, Dict[str, str]] = {}
         finish = ""
         usage: Dict[str, Any] = {}
-        rid = ""
         model_out = ""
-        created = int(time.time())
         reason_id = "rs_" + uuid.uuid4().hex[:24]
         msg_id = "msg_" + uuid.uuid4().hex[:24]
         reason_open = False
@@ -1832,11 +2318,9 @@ class Handler(BaseHTTPRequestHandler):
 
         def _feed(obj: Dict[str, Any]) -> bool:
             """处理一个上游 chat chunk，增量发 Responses 事件。"""
-            nonlocal finish, rid, model_out, created, reason_open, msg_open, msg_out_index
-            if obj.get("id"):
-                rid = obj["id"]
-            if obj.get("created"):
-                created = obj["created"]
+            nonlocal finish, model_out, reason_open, msg_open, msg_out_index, reason_out_index
+            if obj.get('error'):
+                raise ValueError('upstream SSE error')
             if obj.get("model"):
                 model_out = obj["model"]
             if obj.get("usage"):
@@ -1848,48 +2332,52 @@ class Handler(BaseHTTPRequestHandler):
             if d.get("reasoning_content"):
                 if not reason_open:
                     reason_open = True
+                    reason_out_index = offset + int(msg_open)
                     if not _evt("response.output_item.added", {
                             "output_index": reason_out_index,
                             "item": {"type": "reasoning", "id": reason_id,
-                                     "summary": []},
-                            "sequence_number": seq[0]}):
+                                     "summary": []}}):
                         return False
                     if not _evt("response.reasoning_summary_part.added", {
                             "item_id": reason_id,
                             "output_index": reason_out_index,
                             "summary_index": 0,
-                            "part": {"type": "summary_text", "text": ""},
-                            "sequence_number": seq[0]}):
+                            "part": {"type": "summary_text", "text": ""}}):
                         return False
                 reason_parts.append(d["reasoning_content"])
                 if not _evt("response.reasoning_summary_text.delta", {
                         "item_id": reason_id,
                         "output_index": reason_out_index,
                         "summary_index": 0,
-                        "delta": d["reasoning_content"],
-                        "sequence_number": seq[0]}):
+                        "delta": d["reasoning_content"]}):
                     return False
             if d.get("content"):
                 if not msg_open:
                     msg_open = True
                     # 思考先开时消息排第 1，否则消息就是第 0 项。
-                    msg_out_index = 1 if reason_open else 0
+                    msg_out_index = offset + int(reason_open)
                     if not _evt("response.output_item.added", {
                             "output_index": msg_out_index,
                             "item": {"type": "message", "id": msg_id,
                                      "status": "in_progress", "role": "assistant",
-                                     "content": []},
-                            "sequence_number": seq[0]}):
+                                     "content": []}}):
+                        return False
+                    if not _evt("response.content_part.added", {
+                            "item_id": msg_id, "output_index": msg_out_index,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []}}):
                         return False
                 content_parts.append(d["content"])
                 if not _evt("response.output_text.delta", {
-                        "type": "output_text", "text": d["content"],
+                        "delta": d["content"],
                         "item_id": msg_id, "output_index": msg_out_index,
-                        "content_index": 0, "sequence_number": seq[0]}):
+                        "content_index": 0}):
                     return False
             for tc in (d.get("tool_calls") or []):
                 idx = tc.get("index", 0)
                 slot = tools.setdefault(idx, {"name": "", "args": ""})
+                if tc.get("id"):
+                    slot["call_id"] = tc["id"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     slot["name"] += fn["name"]
@@ -1899,6 +2387,14 @@ class Handler(BaseHTTPRequestHandler):
 
         buffer = b""
         stream_eof = False
+        # FIX: finish_reason / [DONE] 出现后不再死等上游 EOF 才收尾。
+        # 上游（GLM 等）正文结束后常迟迟不关连接，旧逻辑一直等 EOF，
+        # 客户端（codex 等）等不到 response.completed 就断开，报
+        # "stream closed before response.completed"。改为：看到结束标记
+        # 后留 2.5s 短窗收尾随的 usage 块，超窗立即进入收尾发 completed。
+        done_marker = False
+        finish_seen = False
+        finish_deadline = 0.0
         try:
             try:
                 first_chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
@@ -1907,8 +2403,9 @@ class Handler(BaseHTTPRequestHandler):
                 gw.usage.record(account=acc.name, model=model, status=0,
                                 latency=time.time() - started, kind="responses",
                                 error=str(exc), stream=True, proxy=acc.proxy)
-                _evt("error", {"type": "error",
-                               "message": f"上游首字节超时：{exc}"})
+                writer.fail('上游首字节超时')
+                return
+            if writer.closed.is_set():
                 return
             if not first_chunk:
                 gw.log(f"[responses] {acc.name} {model} stream 上游空流")
@@ -1928,91 +2425,130 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     payload = line[5:].strip()
                     if payload == b"[DONE]":
+                        # 上游显式收尾标记：立即走收尾，不等 EOF。
+                        finish_seen = True
+                        done_marker = True
+                        finish_deadline = time.monotonic()
                         continue
                     try:
                         obj = json.loads(payload.decode("utf-8"))
-                    except Exception:                   # noqa: BLE001
-                        continue
+                    except (ValueError, UnicodeError):
+                        raise ValueError("malformed upstream SSE data")
                     if not _feed(obj):
                         gw.log(f"[responses] {acc.name} {model} client disconnected")
                         return
-                chunk = self._read_stream_chunk(conn, resp, idle, ping_interval)
+                    if finish and not finish_seen:
+                        # 正文结束：留 2.5s 短窗收 usage 块，超窗直接收尾。
+                        finish_seen = True
+                        finish_deadline = time.monotonic() + 2.5
+                # 结束标记已见、缓冲已清空、短窗已过：不再等上游 EOF。
+                if finish_seen and not b"\n" in buffer and time.monotonic() >= finish_deadline:
+                    break
+                # 结束标记已见时，用剩余窗口做读块预算，避免长等空流。
+                _budget = idle
+                if finish_seen:
+                    _left = finish_deadline - time.monotonic()
+                    if _left <= 0:
+                        break
+                    _budget = _left
+                try:
+                    chunk = self._read_stream_chunk(conn, resp, _budget, ping_interval)
+                except TimeoutError:
+                    if finish_seen:
+                        break
+                    raise
                 if not chunk:
                     stream_eof = True
                     break
                 buffer += chunk
-            # 收尾：先把攒着的工具调用发出去，再按顺序关各项、发 completed。
+            text = ''.join(content_parts)
+            gw.log(f"[responses] terminal={_bj_time()} finish={_trace_id(finish)} done={done_marker} "
+                   f"eof={stream_eof} chars={len(text)} tools={len(tools)} offered={len(sreq.get('tools') or [])}")
+            if not finish_seen:
+                raise ValueError('上游流提前断开，缺少结束标记')
+            if finish in ('length', 'content_filter'):
+                reason = 'max_output_tokens' if finish == 'length' else 'content_filter'
+                gw.usage.record(account=acc.name, model=model, status=200, usage=usage,
+                                latency=time.time()-started, kind='responses', stream=True, error=reason)
+                _evt('response.incomplete', {'response': dict(resp_obj, status='incomplete',
+                     incomplete_details={'reason': reason}, output_text=text,
+                     usage=self._responses_usage(usage))})
+                return
+            if finish not in ('', 'stop', 'tool_calls', 'function_call'):
+                raise ValueError('unexpected upstream finish reason')
+            if not tools and (not text.strip() or finish in ('tool_calls', 'function_call')):
+                raise ValueError('上游未返回有效正文或工具调用')
+            for tool in tools.values():
+                if not tool['name'] or not tool['args'] or not isinstance(json.loads(tool['args']), dict):
+                    raise ValueError('上游工具调用不完整')
+            if not tools:
+                # Text-only turn: record whether it followed a tool result, to
+                # tell "model stopped mid-task" from a final answer in the log.
+                last_role = _trace_id((sreq.get('messages') or [{}])[-1].get('role'))
+                gw.log(f"[responses] text_only last_role={last_role} "
+                       f"colon={text.rstrip().endswith(('：', ':'))}")
+            # Close all finished items before continuing the same downstream response.
             # 工具调用的 output_index 从已开项之后接着排（思考 0、消息 1，
             # 或无思考时消息 0），不与消息撞号。
             if reason_open:
                 _evt("response.reasoning_summary_text.done", {
                     "item_id": reason_id, "output_index": reason_out_index,
-                    "summary_index": 0, "text": "".join(reason_parts),
-                    "sequence_number": seq[0]})
+                    "summary_index": 0, "text": "".join(reason_parts)})
+                _evt("response.reasoning_summary_part.done", {
+                    "item_id": reason_id, "output_index": reason_out_index,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": "".join(reason_parts)}})
                 _evt("response.output_item.done", {
                     "output_index": reason_out_index,
                     "item": {"type": "reasoning", "id": reason_id,
                              "summary": [{"type": "summary_text",
-                                          "text": "".join(reason_parts)}]},
-                    "sequence_number": seq[0]})
-            out_index = (1 if reason_open else 0) + (1 if msg_open else 0)
+                                          "text": "".join(reason_parts)}]}})
+            out_index = offset + (1 if reason_open else 0) + (1 if msg_open else 0)
             for i, t in sorted(tools.items()):
-                call_id = "call_" + uuid.uuid4().hex[:24]
+                call_id = t.get("call_id") or "call_" + uuid.uuid4().hex[:24]
+                item_id = "fc_" + uuid.uuid4().hex[:24]
                 _evt("response.output_item.added", {
                     "output_index": out_index,
-                    "item": {"type": "function_call", "id": call_id,
+                    "item": {"type": "function_call", "id": item_id,
                              "call_id": call_id, "name": t["name"],
-                             "arguments": t["args"], "status": "completed"},
-                    "sequence_number": seq[0]})
+                             "arguments": "", "status": "in_progress"}})
                 _evt("response.function_call_arguments.delta", {
-                    "type": "function_call_arguments", "item_id": call_id,
+                    "item_id": item_id,
                     "output_index": out_index, "content_index": 0,
-                    "delta": t["args"], "sequence_number": seq[0]})
+                    "delta": t["args"]})
                 _evt("response.function_call_arguments.done", {
-                    "type": "function_call_arguments", "item_id": call_id,
+                    "item_id": item_id,
                     "output_index": out_index, "content_index": 0,
-                    "arguments": t["args"], "sequence_number": seq[0]})
+                    "arguments": t["args"]})
                 _evt("response.output_item.done", {
                     "output_index": out_index,
-                    "item": {"type": "function_call", "id": call_id,
+                    "item": {"type": "function_call", "id": item_id,
                              "call_id": call_id, "name": t["name"],
-                             "arguments": t["args"], "status": "completed"},
-                    "sequence_number": seq[0]})
+                             "arguments": t["args"], "status": "completed"}})
                 out_index += 1
             if msg_open:
                 content = "".join(content_parts)
                 _evt("response.output_text.done", {
-                    "type": "output_text", "text": content,
+                    "text": content,
                     "item_id": msg_id, "output_index": msg_out_index,
-                    "content_index": 0, "sequence_number": seq[0]})
+                    "content_index": 0})
+                _evt("response.content_part.done", {
+                    "item_id": msg_id, "output_index": msg_out_index, "content_index": 0,
+                    "part": {"type": "output_text", "text": content, "annotations": []}})
                 _evt("response.output_item.done", {
                     "output_index": msg_out_index,
                     "item": {"type": "message", "id": msg_id,
                              "status": "completed", "role": "assistant",
                              "content": [{"type": "output_text", "text": content,
-                                          "annotations": []}]},
-                    "sequence_number": seq[0]})
-            # 拼最终 response 对象（与非流式 _responses_from_chat 同构）。
-            _msg = {"role": "assistant",
-                    "content": "".join(content_parts),
-                    "reasoning_content": "".join(reason_parts)}
-            if tools:
-                _msg["tool_calls"] = [
-                    {"id": "call_%d" % i, "type": "function",
-                     "function": {"name": t["name"],
-                                  "arguments": t["args"]}}
-                    for i, t in sorted(tools.items())]
-            obj = {"id": rid or ("chatcmpl-" + uuid.uuid4().hex[:12]),
-                   "object": "chat.completion", "created": created,
-                   "model": model_out,
-                   "choices": [{"index": 0, "message": _msg,
-                                "finish_reason": finish or "stop"}],
-                   "usage": usage}
-            resp_final = self._responses_from_chat(
-                obj, gw.display_model(requested, obj.get("model") or ""))
-            resp_final["status"] = "completed"
-            _evt("response.completed", {"response": resp_final,
-                                        "sequence_number": seq[0]})
+                                          "annotations": []}]}})
+            # Preserve the IDs and order already sent on the wire.
+            resp_final = dict(resp_obj, status="completed",
+                              model=gw.display_model(requested, model_out),
+                              output=[completed_items[k] for k in sorted(completed_items)],
+                              output_text=text,
+                              usage=self._responses_usage(usage))
+            if not _evt("response.completed", {"response": resp_final}):
+                raise ConnectionResetError("client disconnected")
             elapsed = time.time() - started
             ttfb = (first_chunk_at - started) if first_chunk_at else elapsed
             gw.pool.report_success(acc, usage, model=model)
@@ -2021,16 +2557,21 @@ class Handler(BaseHTTPRequestHandler):
                             kind="responses", proxy=acc.proxy)
             gw.log(f"[responses] {acc.name} {model} {elapsed:.1f}s http=200 "
                    f"{human_usage(usage)}{_rate(usage, elapsed)} "
-                   f"ttfb={ttfb:.2f}s stream")
+                   f"ttfb={ttfb:.2f}s stream upstream={time.monotonic()-sent:.3f}s")
         except (BrokenPipeError, ConnectionResetError):
-            gw.log(f"[responses] {acc.name} {model} client disconnected")
+            if writer.closed.is_set() or self._client_gone():
+                gw.log(f"[responses] {model} client disconnected")
+            else:
+                gw.log(f"[responses] {model} upstream connection reset")
+                writer.fail('上游连接意外断开，响应未完成')
         except Exception as exc:                        # noqa: BLE001
             gw.log(f"[responses] {acc.name} {model} stream 异常：{exc}")
             gw.usage.record(account=acc.name, model=model, status=0,
                             latency=time.time() - started, kind="responses",
                             error=str(exc), stream=True, proxy=acc.proxy)
-            _evt("error", {"type": "error", "message": str(exc)})
+            writer.fail("上游流异常，未正常完成：" + str(exc))
         finally:
+            writer.sock = None
             gw.pool.release(acc)
             try:
                 gw.models_client.release_stream(
@@ -2047,7 +2588,6 @@ class Handler(BaseHTTPRequestHandler):
         content = msg.get("content") or ""
         reasoning = msg.get("reasoning_content") or ""
         usage = obj.get("usage") or {}
-        ctd = usage.get("completion_tokens_details") or {}
         output: list = []
         if reasoning:
             output.append({"type": "reasoning",
@@ -2073,14 +2613,18 @@ class Handler(BaseHTTPRequestHandler):
                 "model": model, "output": output,
                 "output_text": content, "error": None,
                 "incomplete_details": None,
-                "usage": {
-                    "input_tokens": usage.get("prompt_tokens", 0),
-                    "output_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {
-                        "reasoning_tokens": ctd.get("reasoning_tokens", 0)},
-                }}
+                "usage": self._responses_usage(usage)}
+
+    @staticmethod
+    def _responses_usage(usage):
+        prompt = usage.get("prompt_tokens") or 0
+        completion = usage.get("completion_tokens") or 0
+        return {"input_tokens": prompt, "output_tokens": completion,
+                "total_tokens": usage.get("total_tokens") or prompt + completion,
+                "input_tokens_details": {"cached_tokens":
+                    (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)},
+                "output_tokens_details": {"reasoning_tokens":
+                    (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)}}
 
     def _maybe_compress(self, req: Dict[str, Any], model: str) -> None:
         try:
@@ -2104,13 +2648,16 @@ class Handler(BaseHTTPRequestHandler):
         rate_hits = 0
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
-                acc = gw.pool.acquire(model=model)
+                acc = gw.pool.acquire(model=model, cancelled=self._client_gone)
+            except RateLimited:
+                raise
             except PoolError as exc:
                 pool_err = str(exc)
                 gw.log(f"[warn] {exc}")
                 break
             tried.append(acc.name)
             started = time.time()
+            status = 0
             try:
                 status, _hdrs, data = gw.models_client.call(
                     acc.session, "chat/completions", chat_req,
@@ -2126,34 +2673,39 @@ class Handler(BaseHTTPRequestHandler):
                     ensure_ascii=False).encode("utf-8"))
                 continue
             finally:
-                gw.pool.release(acc)
+                try:
+                    if status == 429:
+                        gw.pool.report_failure(acc, 429, "rate limited", model=model, reset_at=retry_deadline(_hdrs))
+                finally:
+                    gw.pool.release(acc)
             if status == 200:
                 try:
-                    usage = (json.loads(data.decode("utf-8")) or {}).get(
-                        "usage") or {}
+                    obj = json.loads(data.decode("utf-8")) or {}
                 except Exception:                   # noqa: BLE001
-                    usage = {}
+                    obj = {}
+                usage = obj.get("usage") or {}
+                finish, n_tools = _finish_tools(obj)
                 elapsed = time.time() - started
                 gw.pool.report_success(acc, usage, model=model)
                 gw.usage.record(account=acc.name, model=model, status=200,
                                 usage=usage, latency=elapsed, kind="chat",
                                 proxy=acc.proxy)
                 gw.log(f"[call] {acc.name} {model} {elapsed:.1f}s http=200 "
-                       f"{human_usage(usage)}{_rate(usage, elapsed)}"
+                       f"{human_usage(usage)}{_rate(usage, elapsed)} "
+                       f"finish={_trace_id(finish)} tools={n_tools}"
                        f"{f' [{tag}]' if tag else ''}")
                 return 200, data
             reason = data[:200].decode("utf-8", "replace")
             gw.usage.record(account=acc.name, model=model, status=status,
                             latency=time.time() - started, kind="chat",
                             error=reason, proxy=acc.proxy)
-            gw.pool.report_failure(acc, status, reason, model=model)
+            if status != 429:
+                gw.pool.report_failure(acc, status, reason, model=model)
             last = (status, data)
             if status in self.FATAL_REQUEST:        # not an account problem
                 break
             if status == 429:
-                rate_hits += 1
-                if not _rate_backoff(gw, acc.name, model, rate_hits):
-                    break
+                raise RateLimited(acc.model_cooldowns.get(model, {}).get("until", 0) - time.time())
         if not last[1]:
             return (503, json.dumps(
                 {"error": {"message": pool_err or "无可用账号 / no usable account",
@@ -2185,6 +2737,8 @@ class Handler(BaseHTTPRequestHandler):
             req["max_completion_tokens"] = _max_out
         stream = bool(req.get("stream"))
         skey = session_key(req)                 # 会话粘性键（可能为 None）
+        gw.log(f"[chat] in stream={stream} tools={len(req.get('tools') or [])} "
+               f"{_msg_shape(req.get('messages'))}")
 
         # image 等非 chat 模型打 chat/completions 上游必 404，还会把账号
         # 打进冷却。这里直接 400 快速失败并指路正确端点（不打上游、不冷却）。
@@ -2235,6 +2789,11 @@ class Handler(BaseHTTPRequestHandler):
         if purpose:
             extra["X-Loomy-Request-Purpose"] = purpose
         req["model"] = model
+        req["messages"], _dropped = _drop_empty_users(req.get("messages") or [])
+        req["messages"], _merged = _merge_split_assistants(req["messages"])
+        if _dropped or _merged:
+            gw.log(f"[chat] cleaned dropped_empty_user={_dropped} "
+                   f"merged_split_assistant={_merged} {_msg_shape(req['messages'])}")
         self._maybe_compress(req, model)
 
         if stream:
@@ -2250,12 +2809,15 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     acc = gw.pool.acquire(exclude=tried, model=model,
                                           session_key_value=skey)
+                except RateLimited as exc:
+                    raise
                 except PoolError as exc:
                     pool_err = str(exc)
                     gw.log(f"[warn] {exc}")
                     break
                 tried.append(acc.name)
                 started = time.time()
+                status = 0
                 try:
                     status, _hdrs, data = gw.models_client.call(
                         acc.session, "chat/completions", req, extra,
@@ -2275,20 +2837,26 @@ class Handler(BaseHTTPRequestHandler):
                         "type": "upstream_error", "code": 504}},
                         ensure_ascii=False).encode("utf-8")
                 finally:
-                    gw.pool.release(acc)
+                    try:
+                        if status == 429:
+                            gw.pool.report_failure(acc, 429, "rate limited", model=model, reset_at=retry_deadline(_hdrs))
+                    finally:
+                        gw.pool.release(acc)
                 if status == 200:
                     try:
                         obj = json.loads(data.decode("utf-8"))
                     except Exception:                   # noqa: BLE001
                         obj = None
                     usage = (obj or {}).get("usage") or {}
+                    finish, n_tools = _finish_tools(obj)
                     elapsed = time.time() - started
                     gw.pool.report_success(acc, usage, model=model)
                     gw.usage.record(account=acc.name, model=model, status=200,
                                     usage=usage, latency=elapsed, kind="chat",
                                     proxy=acc.proxy)
                     gw.log(f"[call] {acc.name} {model} {elapsed:.1f}s http=200 "
-                           f"{human_usage(usage)}{_rate(usage, elapsed)}")
+                           f"{human_usage(usage)}{_rate(usage, elapsed)} "
+                           f"finish={_trace_id(finish)} tools={n_tools}")
                     return (200, data)
                 last = (status, data)
                 reason = data[:200].decode("utf-8", "replace")
@@ -2297,7 +2865,8 @@ class Handler(BaseHTTPRequestHandler):
                                 error=reason, proxy=acc.proxy)
                 if status in self.ACCOUNT_FAULT:
                     gw.log(f"[call] {acc.name} {model} http={status} → 账号问题，换账号重试")
-                    gw.pool.report_failure(acc, status, reason, model=model)
+                    if status != 429:
+                        gw.pool.report_failure(acc, status, reason, model=model)
                     if skey:
                         gw.pool.sticky.unbind(skey, acc.name)   # 失败解绑
                     if status == 429:
@@ -2306,7 +2875,8 @@ class Handler(BaseHTTPRequestHandler):
                             break
                 else:
                     # upstream hiccup (502/504/500) — do NOT punish the account
-                    gw.pool.report_failure(acc, status, reason, model=model)
+                    if status != 429:
+                        gw.pool.report_failure(acc, status, reason, model=model)
                     gw.log(f"[call] {acc.name} {model} http={status} → 上游异常，换账号重试"
                            f"（不冷却该账号）")
                 if status in self.FATAL_REQUEST:        # not an account problem
@@ -2436,6 +3006,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
                                       session_key_value=skey)
+            except RateLimited as exc:
+                if early:
+                    return _send_tail(str(exc), 429)
+                raise
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 break
@@ -2468,14 +3042,13 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if resp.status == 200:
                 break
-            data = resp.read()
-            conn.close()
+            data = self._read_rejection(conn, resp, acc, model)
             reason = data[:200].decode("utf-8", "replace")
-            gw.pool.release(acc)
             if resp.status in self.ACCOUNT_FAULT:
                 gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
                        f" → 账号问题，换账号重试")
-                gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status != 429:
+                    gw.pool.report_failure(acc, resp.status, reason, model=model)
                 if skey:
                     gw.pool.sticky.unbind(skey, acc.name)
                 if resp.status == 429:
@@ -2484,14 +3057,15 @@ class Handler(BaseHTTPRequestHandler):
                     if not _rate_backoff(gw, acc.name, model, rate_hits):
                         stop_429 = True
             else:
-                gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status != 429:
+                    gw.pool.report_failure(acc, resp.status, reason, model=model)
                 gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
             conn = resp = None
             if stop_429:
                 break
 
-        if last_429_data is not None:
+        if last_429_data is not None and resp is None:
             if early:
                 _send_tail("上游限流 / upstream rate limited (429): "
                            + last_429_data[:300].decode("utf-8", "replace"),
@@ -2537,23 +3111,43 @@ class Handler(BaseHTTPRequestHandler):
         usage: Dict[str, Any] = {}
         buffer = b""
         display: Optional[str] = None
+        # For the success log only (same fields the other two paths record):
+        # last finish_reason, distinct tool-call slots, text length.
+        seen: Dict[str, Any] = {"finish": "", "tools": set(), "chars": 0}
+
+        def _track(obj: Dict[str, Any]) -> None:
+            ch = (obj.get("choices") or [{}])[0]
+            if ch.get("finish_reason"):
+                seen["finish"] = ch["finish_reason"]
+            d = ch.get("delta") or {}
+            if d.get("content"):
+                seen["chars"] += len(d["content"])
+            for tc in d.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") or tc.get("id"):
+                    seen["tools"].add(tc.get("index", 0))
 
         def _emit_lines(data: bytes) -> bool:
             """把 data 里的完整 SSE 行按对外 model 改写后发给客户端；
             不完整的行尾留在 buffer 里等下一段。返回 False 表示客户端已断开。
             对外显示名由第一个带 model 的帧决定（display_model）：上游按
-            请求服务时报对外 id，上游静默回落时如实报被服务的模型。"""
+            请求服务时报对外 id，上游静默回落时如实报被服务的模型。
+            每个 data 行只解析一次：model 改写、usage 累计、finish/tools 统计共用。"""
             nonlocal buffer, display
             buffer += data
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
-                if display is None:
-                    try:
-                        _j = json.loads(line.strip()[5:].strip().decode("utf-8"))
-                    except Exception:                   # noqa: BLE001
-                        _j = None
-                    if isinstance(_j, dict) and _j.get("model"):
-                        display = gw.display_model(requested, _j["model"])
+                obj = None
+                s = line.strip()
+                if s.startswith(b"data:"):
+                    payload = s[5:].strip()
+                    if payload and payload != b"[DONE]":
+                        try:
+                            obj = json.loads(payload.decode("utf-8"))
+                        except Exception:               # noqa: BLE001
+                            obj = None
+                if display is None and isinstance(obj, dict) and obj.get("model"):
+                    display = gw.display_model(requested, obj["model"])
                 if display is not None:
                     line = _rewrite_sse_model(line, display)
                 try:
@@ -2561,7 +3155,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     return False
-                sse_usage(line.strip(), usage)
+                if isinstance(obj, dict):
+                    u = extract_usage(obj)
+                    if u:
+                        usage.update(u)
+                    _track(obj)
             return True
 
         # 首块：心跳等满 idle 预算——上游已接单，慢 prefill 合法，耐心等；
@@ -2640,7 +3238,9 @@ class Handler(BaseHTTPRequestHandler):
                             proxy=acc.proxy)
             gw.log(f"[call] {acc.name} {model} {elapsed:.1f}s http=200 "
                    f"{human_usage(usage)}{_rate(usage, elapsed)} "
-                   f"ttfb={ttfb:.2f}s stream")
+                   f"ttfb={ttfb:.2f}s stream "
+                   f"finish={_trace_id(seen['finish'])} tools={len(seen['tools'])} "
+                   f"chars={seen['chars']}")
         except (BrokenPipeError, ConnectionResetError):
             gw.log(f"[call] {acc.name} {model} client disconnected")
         except Exception as exc:                        # noqa: BLE001
@@ -2676,6 +3276,18 @@ class Handler(BaseHTTPRequestHandler):
         requested_raw = payload.get("model")
         payload["model"] = gw.resolve_model(requested_raw)
         model = payload["model"]
+        # Two content-free shape lines per request: what the caller (New API)
+        # sent in Anthropic form, and what this gateway forwards in chat form.
+        _tc_in = req.get('tool_choice')
+        _tc_in = _tc_in.get('type', '?') if isinstance(_tc_in, dict) else (_tc_in or '-')
+        _tc_out = payload.get('tool_choice')
+        _tc_out = (f"function:{_tc_out['function'].get('name')}"
+                   if isinstance(_tc_out, dict) else (_tc_out or '-'))
+        gw.log(f"[messages] in stream={bool(req.get('stream'))} "
+               f"tools={len(req.get('tools') or [])} tc={_tc_in} "
+               f"{_anth_shape(req)}")
+        gw.log(f"[messages] chat tools={len(payload.get('tools') or [])} "
+               f"tc={_tc_out} {_msg_shape(payload.get('messages'))}")
         _orig_max = int(payload.get("max_tokens") or 0)
         payload["max_tokens"] = gw.max_output_tokens(model)
         skey = session_key(payload)
@@ -2730,11 +3342,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
                                       session_key_value=skey)
+            except RateLimited as exc:
+                return self._messages_limit(exc)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 break
             tried.append(acc.name)
             started = time.time()
+            status = 0
             try:
                 status, _h, data = gw.models_client.call(
                     acc.session, "chat/completions", payload, proxy=acc.proxy or None,
@@ -2743,7 +3358,11 @@ class Handler(BaseHTTPRequestHandler):
                     # 所以保持 3600 显式传入（与生图 _passthrough 同理）。
                     timeout=float(gw.cfg.get("timeout") or 3600))
             finally:
-                gw.pool.release(acc)
+                try:
+                    if status == 429:
+                        gw.pool.report_failure(acc, 429, "rate limited", model=model, reset_at=retry_deadline(_h))
+                finally:
+                    gw.pool.release(acc)
             if status == 200:
                 obj = json.loads(data.decode("utf-8"))
                 usage = obj.get("usage") or {}
@@ -2751,8 +3370,11 @@ class Handler(BaseHTTPRequestHandler):
                 gw.pool.report_success(acc, usage, model=model)
                 gw.usage.record(account=acc.name, model=model, status=200, usage=usage,
                                 latency=elapsed, kind="messages", proxy=acc.proxy)
+                _ch = (obj.get("choices") or [{}])[0]
                 gw.log(f"[messages] {acc.name} {model} {elapsed:.1f}s "
-                       f"http=200 {human_usage(usage)}{_rate(usage, elapsed)}")
+                       f"http=200 {human_usage(usage)}{_rate(usage, elapsed)} "
+                       f"finish={_trace_id(_ch.get('finish_reason'))} "
+                       f"tools={len((_ch.get('message') or {}).get('tool_calls') or [])}")
                 return self._json(200, anth.openai_to_anthropic(
                     obj, gw.display_model(requested_raw, obj.get("model") or "")))
             last = (status, data)
@@ -2760,13 +3382,17 @@ class Handler(BaseHTTPRequestHandler):
             gw.usage.record(account=acc.name, model=model, status=status,
                             latency=time.time() - started, kind="messages",
                             error=reason, proxy=acc.proxy)
+            if status == 429:
+                return self._messages_limit(RateLimited(acc.model_cooldowns.get(model, {}).get("until", 0) - time.time()))
             if status in self.ACCOUNT_FAULT:
-                gw.pool.report_failure(acc, status, reason, model=model)
+                if status != 429:
+                    gw.pool.report_failure(acc, status, reason, model=model)
                 if skey:
                     gw.pool.sticky.unbind(skey, acc.name)
                 gw.log(f"[messages] {acc.name} {model} http={status} → 账号问题，换账号重试")
             else:
-                gw.pool.report_failure(acc, status, reason, model=model)
+                if status != 429:
+                    gw.pool.report_failure(acc, status, reason, model=model)
                 gw.log(f"[messages] {acc.name} {model} http={status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
             if status in self.FATAL_REQUEST:
@@ -2796,6 +3422,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 acc = gw.pool.acquire(exclude=tried, model=model,
                                       session_key_value=skey)
+            except RateLimited as exc:
+                return self._messages_limit(exc)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 break
@@ -2820,18 +3448,20 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if resp.status == 200:
                 break
-            data = resp.read()
-            conn.close()
+            data = self._read_rejection(conn, resp, acc, model)
             reason = data[:200].decode("utf-8", "replace")
-            gw.pool.release(acc)
+            if resp.status == 429:
+                return self._messages_limit(RateLimited(acc.model_cooldowns.get(model, {}).get("until", 0) - time.time()))
             if resp.status in self.ACCOUNT_FAULT:
-                gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status != 429:
+                    gw.pool.report_failure(acc, resp.status, reason, model=model)
                 if skey:
                     gw.pool.sticky.unbind(skey, acc.name)
                 gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
                        f" → 账号问题，换账号重试")
             else:
-                gw.pool.report_failure(acc, resp.status, reason, model=model)
+                if resp.status != 429:
+                    gw.pool.report_failure(acc, resp.status, reason, model=model)
                 gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
             conn = resp = None
@@ -2865,7 +3495,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         # message_start 先发（Anthropic 协议要求），它本身就是流向客户端
-        # 的字节；首块等待仍由心跳循环顶着，慢 prefill 时每 15s 一个 : ping。
+        # 的字节；首块等待仍由心跳循环顶着，慢 prefill 时每个心跳周期一个 : ping。
         buffer = b""
         stream_eof = False  # 只有读到 EOF 才算干净，finally 据此决定回池还是关闭
         try:
@@ -2924,7 +3554,11 @@ class Handler(BaseHTTPRequestHandler):
                             stream=True, kind="messages", proxy=acc.proxy)
             gw.log(f"[messages] {acc.name} {model} {elapsed:.1f}s "
                    f"http=200 {human_usage(translator.usage)}"
-                   f"{_rate(translator.usage, elapsed)} ttfb={ttfb:.2f}s stream")
+                   f"{_rate(translator.usage, elapsed)} ttfb={ttfb:.2f}s stream "
+                   f"finish={_trace_id(translator.finish_reason)} "
+                   f"tools={translator.tool_calls} "
+                   f"frags={translator.tool_frags}/{translator.tool_bad_args} "
+                   f"chars={translator.text_chars}")
         except (BrokenPipeError, ConnectionResetError):
             gw.log(f"[messages] {acc.name} {model} client disconnected")
         except Exception as exc:                        # noqa: BLE001

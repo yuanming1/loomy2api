@@ -13,6 +13,12 @@ from loomy2api.pool import AccountPool, PoolError
 from tests.support import make_config
 
 
+def pick_name(pool):
+    acc = pool.acquire()
+    pool.release(acc)
+    return acc.name
+
+
 class TestPool(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -58,7 +64,7 @@ class TestPool(unittest.TestCase):
         ])
         self.cfg["strategy"] = "round_robin"
         pool = AccountPool(self.cfg)
-        self.assertEqual([pool.acquire().name for _ in range(4)], ["a", "b", "a", "b"])
+        self.assertEqual([pick_name(pool) for _ in range(4)], ["a", "b", "a", "b"])
 
     def test_lru_strategy(self):
         self._write([
@@ -79,6 +85,7 @@ class TestPool(unittest.TestCase):
         pool = AccountPool(self.cfg)
         pool.report_failure(pool.get("a"), 401, "invalid session")
         self.assertEqual(pool.acquire().name, "b")
+        pool.release(pool.get("b"))
         self.assertEqual(pool.usable()[0].name, "b")
         # a 401 clears the session, so it needs credentials to come back
         self.assertFalse(pool.get("a").session_valid)
@@ -175,7 +182,7 @@ class TestPool(unittest.TestCase):
              "expireAt": int(time.time()) + 14 * 86400},
         ])
         pool = AccountPool(self.cfg)
-        names = {pool.acquire().name for _ in range(6)}
+        names = {pick_name(pool) for _ in range(6)}
         self.assertNotIn("dead", names)          # 没 session：出局
         self.assertIn("stale_ttl", names)        # TTL 过期：照常轮换
         self.assertIn("alive", names)

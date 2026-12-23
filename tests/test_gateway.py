@@ -409,6 +409,37 @@ class AuthTestCase(_Harness, unittest.TestCase):
         self.assertIn("wrong-ke…", logged)          # masked, not the full secret
         self.assertNotIn("wrong-key-123456", logged)
 
+    def test_keyless_get_probe_rejected_quietly(self):
+        # favicon / VCS 扫描 / 未登录面板轮询：无凭证的只读探测，线上一天
+        # 刷 200+ 行（[auth] 拒绝 + → 401 成对），排障时全是噪音。
+        buf = io.StringIO()
+        original = self.gateway.log
+        self.gateway.log = lambda msg, **kw: (buf.write(str(msg) + "\n"), original(msg))[1]
+        try:
+            for path in ("/favicon.ico", "/.git/config", "/api/panel/state"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    self.get(path)
+                self.assertEqual(ctx.exception.code, 401, path)
+        finally:
+            self.gateway.log = original
+        self.assertNotIn("[auth]", buf.getvalue())
+        self.assertNotIn("→ 401", buf.getvalue())
+
+    def test_keyless_post_rejected_and_logged(self):
+        # 边界：只静音 GET/HEAD；客户端忘了带 key 的 POST 仍要留痕。
+        buf = io.StringIO()
+        original = self.gateway.log
+        self.gateway.log = lambda msg, **kw: (buf.write(str(msg) + "\n"), original(msg))[1]
+        try:
+            with self.assertRaises(urllib.error.HTTPError):
+                self.post("/v1/chat/completions",
+                          {"model": "fake-model",
+                           "messages": [{"role": "user", "content": "x"}]})
+        finally:
+            self.gateway.log = original
+        self.assertIn("[auth] 拒绝 POST", buf.getvalue())
+        self.assertIn("→ 401", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

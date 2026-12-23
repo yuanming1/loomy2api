@@ -247,7 +247,7 @@ class FakeUpstream:
                     {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 4,
                                               "points_consumed": 1}},
                 ]
-                for chunk in chunks:
+                for chunk in getattr(fake, "response_chunks", None) or chunks:
                     payload = {"id": "chatcmpl-fake", "model": model, **chunk}
                     self.wfile.write(
                         f"data: {json.dumps(payload)}\n\n".encode())

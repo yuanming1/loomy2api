@@ -3,7 +3,9 @@
 Lets Claude Code (and anything else that speaks ``/v1/messages``) talk to the
 Loomy upstream, including tool calls and streaming.  Reasoning output
 (``reasoning_content``) is surfaced as Anthropic ``thinking`` blocks so nothing
-is silently dropped.
+is silently dropped.  Image blocks (``base64``/``url`` sources) become OpenAI
+``image_url`` parts so vision models actually receive them -- including images
+inside ``tool_result`` blocks, which ride along in a trailing user message.
 """
 
 from __future__ import annotations
@@ -40,6 +42,68 @@ def _tool_result_text(block: Dict[str, Any]) -> str:
     return _blocks_to_text(content)
 
 
+def _image_url_part(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Anthropic ``image`` block → OpenAI ``image_url`` part, or ``None`` when
+    the block carries no usable source.
+
+    ``base64`` sources become ``data:`` URLs; ``url`` sources pass through
+    as-is. Anything else (e.g. newer ``file_id`` sources) has no chat
+    equivalent and is skipped rather than sent malformed.
+    """
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    stype = source.get("type")
+    if stype == "base64":
+        data = source.get("data")
+        if not data:
+            return None
+        media = str(source.get("media_type") or "image/png")
+        return {"type": "image_url",
+                "image_url": {"url": f"data:{media};base64,{data}"}}
+    if stype == "url":
+        url = source.get("url")
+        if isinstance(url, str) and url:
+            return {"type": "image_url", "image_url": {"url": url}}
+    return None
+
+
+def _tool_result_image_parts(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Image parts embedded in a ``tool_result``'s block content, in order."""
+    content = block.get("content")
+    if not isinstance(content, list):
+        return []
+    parts: List[Dict[str, Any]] = []
+    for sub in content:
+        if isinstance(sub, dict) and sub.get("type") == "image":
+            part = _image_url_part(sub)
+            if part is not None:
+                parts.append(part)
+    return parts
+
+
+def _parts_to_chat_content(parts: List[Any]) -> Any:
+    """Ordered text/image segments → Chat Completions ``content``.
+
+    Text-only input keeps the plain string form the bridge always emitted
+    (texts joined by ``\\n``, blanks filtered); the first image part switches
+    the whole message to the multimodal list form, where adjacent text
+    segments merge and block order is preserved.
+    """
+    if not any(isinstance(p, dict) for p in parts):
+        return "\n".join(t for t in parts if t) or None
+    out: List[Dict[str, Any]] = []
+    for p in parts:
+        if isinstance(p, dict):
+            out.append(p)
+        elif p:
+            if out and out[-1].get("type") == "text":
+                out[-1]["text"] += "\n" + p
+            else:
+                out.append({"type": "text", "text": p})
+    return out or None
+
+
 def anthropic_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
     """Translate an Anthropic ``/v1/messages`` request into Chat Completions."""
     messages: List[Dict[str, Any]] = []
@@ -55,7 +119,7 @@ def anthropic_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
             messages.append({"role": role, "content": content})
             continue
 
-        texts: List[str] = []
+        parts: List[Any] = []          # ordered: text strings + image parts
         tool_calls: List[Dict[str, Any]] = []
         tool_messages: List[Dict[str, Any]] = []
         for block in content or []:
@@ -63,7 +127,11 @@ def anthropic_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             kind = block.get("type")
             if kind == "text":
-                texts.append(str(block.get("text") or ""))
+                parts.append(str(block.get("text") or ""))
+            elif kind == "image":
+                part = _image_url_part(block)
+                if part is not None:
+                    parts.append(part)
             elif kind == "tool_use":
                 tool_calls.append({
                     "id": block.get("id") or f"call_{uuid.uuid4().hex[:12]}",
@@ -80,13 +148,24 @@ def anthropic_to_openai(req: Dict[str, Any]) -> Dict[str, Any]:
                     "tool_call_id": block.get("tool_use_id") or "",
                     "content": _tool_result_text(block),
                 })
+                # OpenAI tool messages only take a string, so images inside a
+                # tool_result ride along in a user message right after it --
+                # the standard bridge shape for screenshot-style results.
+                img_parts = _tool_result_image_parts(block)
+                if img_parts:
+                    label = str(block.get("tool_use_id") or "").strip()
+                    marker = (f"[Image from tool result {label}]" if label
+                              else "[Image from tool result]")
+                    tool_messages.append({"role": "user", "content":
+                                          [{"type": "text", "text": marker}]
+                                          + img_parts})
 
         # tool_result blocks arrive inside a *user* message; they become
         # standalone "tool" messages, and no empty user scaffold is emitted.
-        if texts or tool_calls:
+        if parts or tool_calls:
             out_message: Dict[str, Any] = {
                 "role": role,
-                "content": "\n".join(t for t in texts if t) or None,
+                "content": _parts_to_chat_content(parts),
             }
             if tool_calls:
                 out_message["tool_calls"] = tool_calls
@@ -196,6 +275,13 @@ class StreamTranslator:
         self._text_open = False
         self._text_index = 0
         self._think_open = False
+        # Diagnostics for the request log (no content): tool_use blocks emitted,
+        # text length, and the two ways a fragmented (standard OpenAI-style)
+        # tool_call stream would break this translator's "whole block" assumption.
+        self.tool_calls = 0
+        self.text_chars = 0
+        self.tool_frags = 0        # tool_call deltas without a function name
+        self.tool_bad_args = 0     # name present but arguments not valid JSON
 
     # -- helpers --------------------------------------------------------
 
@@ -241,6 +327,7 @@ class StreamTranslator:
 
         text = delta.get("content")
         if text:
+            self.text_chars += len(text)
             if self._think_open and not self._text_open:
                 self._think_open = False
                 yield self._ev("content_block_stop", {
@@ -259,11 +346,14 @@ class StreamTranslator:
         for call in delta.get("tool_calls") or []:
             fn = call.get("function") or {}
             if not fn.get("name"):
+                self.tool_frags += 1
                 continue
             try:
                 args = json.loads(fn.get("arguments") or "{}")
             except Exception:                           # noqa: BLE001
                 args = {}
+                self.tool_bad_args += 1
+            self.tool_calls += 1
             index = self._text_index + 1 if self._text_open else 0
             yield self._ev("content_block_start", {
                 "type": "content_block_start", "index": index,

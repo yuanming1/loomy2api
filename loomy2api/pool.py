@@ -55,8 +55,31 @@ def next_day_4am(now: Optional[float] = None) -> float:
     return target.timestamp()
 
 
+import math
+from email.utils import parsedate_to_datetime
+
+
+def retry_deadline(headers):
+    raw = next((str(v).strip() for k, v in (headers or {}).items() if k.lower() == "retry-after"), "")
+    if not raw:
+        return None
+    try:
+        now = time.time()
+        end = now + int(raw) if raw.isdigit() else parsedate_to_datetime(raw).timestamp()
+        return end if end > now else None
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 class PoolError(RuntimeError):
     pass
+
+
+class RateLimited(PoolError):
+    def __init__(self, seconds, busy=False):
+        self.retry_after = max(1, math.ceil(seconds))
+        reason = "账号并发已满" if busy else "模型限流"
+        super().__init__(f"{reason}，请在 {self.retry_after} 秒后重试")
 
 
 class AccountPool:
@@ -68,6 +91,8 @@ class AccountPool:
         self._lock = threading.RLock()
         self._accounts: List[Account] = []
         self._rr_index = 0
+        self._slots = threading.Condition()
+        self._rate_hits = {}
         self._rr_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -534,7 +559,7 @@ class AccountPool:
 
     # ------------------------------------------------------------ routing
 
-    def usable(self, exclude: Sequence[str] = (), model: str = "") -> List[Account]:
+    def usable(self, exclude: Sequence[str] = (), model: str = "", *, include_busy=False) -> List[Account]:
         """可用候选：启用 + 无冷却/熔断 + session 有效 + 有额度 + 未占满在途。
 
         传 model 时叠加模型级冷却判定（该模型被限流的账号换模型仍可用）。
@@ -550,7 +575,7 @@ class AccountPool:
                 continue
             if model and acc.model_cooled(model, now):
                 continue
-            if self.inflight.full(acc.name):
+            if not include_busy and self.inflight.full(acc.name):
                 continue
             # 本地 TTL（expire_at）是编出来的假值，**不作为路由门槛** ——
             # 所有还持有 session 的号正常参与轮换，凭证死活由上游 401/403
@@ -558,11 +583,36 @@ class AccountPool:
             out.append(acc)
         return out
 
-    def acquire(self, exclude: Sequence[str] = (), model: str = "",
+    def acquire(self, exclude=(), model="", session_key_value=None, *, wait=None, cancelled=None):
+        # Serialize selection and reservation. Condition.wait releases the lock.
+        deadline = time.monotonic() + (wait if wait is not None else (30 if model else 0))
+        with self._slots:
+            while True:
+                if cancelled and cancelled():
+                    raise PoolError("client disconnected while waiting")
+                now = time.time()
+                choices = [a for a in self.accounts if a.enabled and a.name not in exclude]
+                if not choices:
+                    raise PoolError("没有其他候选账号" if exclude else "账号池里没有可用账号（为空或全部禁用）")
+                eligible = [a for a in choices if a.available != 0 and a.breaker_until <= now
+                            and a.cooldown_until <= now and not a.model_cooled(model, now)]
+                if any(not self.inflight.full(a.name) for a in eligible):
+                    return self._reserve(exclude, model, session_key_value)
+                limits = [a.model_cooldowns.get(model, {}) for a in choices]
+                delays = [r['until']-now for r in limits if r.get('rate') and r['until'] > now]
+                if not eligible and not delays:
+                    raise PoolError("账号处于冷却、熔断或额度耗尽状态")
+                left = deadline - time.monotonic()
+                delay = min(delays) if delays else 1
+                if left <= 0 or (not eligible and delay > left + 0.1):
+                    raise RateLimited(delay, busy=bool(eligible))
+                self._slots.wait(min(left, delay, 0.5))
+
+    def _reserve(self, exclude: Sequence[str] = (), model: str = "",
                 session_key_value: Optional[str] = None) -> Account:
         """选一个账号（session 保证可用），并占用一个在途租约。
 
-        顺序：会话粘性命中 → 三因子加权 Top-N 抽签 → 全冷却兜底。
+        顺序：会话粘性命中 → 三因子加权 Top-N 抽签 → 未登录候选续期。
         调用方用完必须 `release(acc)`（流式在 finally 里，非流式在 finally 里）。
         """
         now = time.time()
@@ -576,7 +626,7 @@ class AccountPool:
             bound = self.sticky.get(session_key_value)
             if bound and bound not in exclude:
                 acc = self.get(bound)
-                if acc is not None and acc.healthy(now) and acc.session_valid \
+                if acc is not None and acc.healthy_for_model(model, now) and acc.available != 0 \
                         and not self.inflight.full(acc.name):
                     try:
                         self.ensure_session(acc)
@@ -604,28 +654,11 @@ class AccountPool:
                 candidates = rotated
                 self.log(f"会话绑定过期，轮换：{old_bound} → 重新选号")
         if not candidates:
-            # 没有健康账号：给单账号/全冷却场景一次自愈机会
-            all_enabled = [a for a in self.accounts
-                           if a.enabled and a.name not in exclude]
-            if not all_enabled:
-                raise PoolError("账号池里没有可用账号（accounts.json 为空或全部禁用）")
-            if model:
-                # 模型级冷却导致全员不可用 → 退一步忽略模型冷却（换模型才有意义，
-                # 但至少不要直接 503）
-                relaxed = [a for a in all_enabled
-                           if a.healthy(now) and a.session_valid
-                           and not self.inflight.full(a.name)]
-                candidates = relaxed or []
-            if not candidates:
-                # 先要「本地仍判有效」的：本地 TTL 过期已经不代表凭证失效
-                # （见 account.session_valid），但没必要优先把流量送给它。
-                candidates = [a for a in all_enabled
-                              if a.session_valid and not self.inflight.full(a.name)]
-            if not candidates:
-                # 一个本地有效的都没有了：放行本地已过期的号，让上游 401/403
-                # 终裁 —— 总比直接 502 甩给客户端强（网关有失败换号重试）。
-                candidates = [a for a in all_enabled if not self.inflight.full(a.name)]
-            self.log("没有健康账号，尝试对现有账号续期/重登")
+            # Allow reauthentication, never ignore cooldowns or active leases.
+            candidates = [a for a in self.accounts if a.enabled and a.name not in exclude
+                          and a.available != 0 and a.cooldown_until <= now
+                          and a.breaker_until <= now and not a.model_cooled(model, now)
+                          and not self.inflight.full(a.name)]
 
         # 3) 逐个尝试：ensure_session 失败就换下一个候选，
         #    不让单个僵尸账号杀死整个请求（之前是直接抛 PoolError，
@@ -697,7 +730,9 @@ class AccountPool:
     def release(self, acc: Optional[Account]) -> None:
         """归还在途租约（幂等）。"""
         if acc is not None:
-            self.inflight.release(acc.name)
+            with self._slots:
+                self.inflight.release(acc.name)
+                self._slots.notify_all()
 
     def report_success(self, acc: Account, usage: Optional[Dict] = None,
                        model: str = "") -> None:
@@ -709,7 +744,9 @@ class AccountPool:
                 acc.available = max(0, int(acc.available) - int(points))
         acc.last_error = ""
         acc.note_success()
-        if model and acc.model_cooled(model):
+        if model:
+            self._rate_hits.pop((acc.name, model), None)
+        if model and acc.model_cooled(model) and not acc.model_cooldowns[model].get("rate"):
             # 该模型实测又通了 → 清掉它的模型级负缓存
             acc.model_cooldowns.pop(model, None)
         self.save()
@@ -747,18 +784,27 @@ class AccountPool:
             hours = (until - time.time()) / 3600
             self.log(f"账号 {acc.name} 额度耗尽（402）→ 硬冷却 {hours:.1f}h 至次日 04:00")
         elif status == 429:
-            base = float(self.cfg.get("soft_rate_base_seconds") or 600)
-            cap = float(self.cfg.get("soft_rate_max_seconds") or 7200)
-            until = acc.cool_soft(base, cap, acc.last_error, reset_at=reset_at)
-            left = until - time.time()
+            base = float(self.cfg.get("soft_rate_base_seconds") or 30)
+            cap = float(self.cfg.get("soft_rate_max_seconds") or 300)
             if model:
-                # 模型级限流：只冷这个模型，换模型还能用
-                acc.model_cooldowns[model] = {
-                    "until": until, "reason": acc.last_error, "hits": 1}
-                self.log(f"账号 {acc.name} 模型 {model} 限流（429）→ 模型级冷却 {left:.0f}s")
+                with self._slots:
+                    now = time.time()
+                    key = (acc.name, model)
+                    old = acc.model_cooldowns.get(model, {})
+                    if old.get("rate") and old["until"] > now:
+                        until = max(old["until"], reset_at or 0)
+                        hits = old["hits"]
+                    else:
+                        previous, expiry = self._rate_hits.get(key, (0, 0))
+                        hits = previous + 1 if now < expiry else 1
+                        delay = min(cap, base * 2 ** min(hits - 1, 10))
+                        until = reset_at if reset_at and reset_at > now else now + delay
+                    self._rate_hits[key] = (hits, until + 600)
+                    acc.model_cooldowns[model] = dict(until=until, reason=acc.last_error, hits=hits, rate=True)
+                    self._slots.notify_all()
+                self.log(f"模型 {model} 429 冷却 {until-now:.1f}s，连续 {hits} 次，来源={'Retry-After' if reset_at else '自动退避'}")
             else:
-                self.log(f"账号 {acc.name} 限流（429）→ 软冷却 {left:.0f}s"
-                         f"（streak={acc.soft_streak}）")
+                acc.cool_soft(base, cap, acc.last_error, reset_at=reset_at)
         elif status == 404:
             if model:
                 # 404 + 模型 → 上游没有这个模型 / 不支持该调用方式

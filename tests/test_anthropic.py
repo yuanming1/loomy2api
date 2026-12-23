@@ -53,6 +53,103 @@ class TestRequestTranslation(unittest.TestCase):
         self.assertEqual(out["stop"], ["\n\n"])
 
 
+class TestImageTranslation(unittest.TestCase):
+    def test_base64_image_part(self):
+        out = anth.anthropic_to_openai({
+            "model": "m", "max_tokens": 8,
+            "messages": [{"role": "user", "content": [
+                {"type": "image",
+                 "source": {"type": "base64", "media_type": "image/png",
+                            "data": "aGVsbG8="}},
+                {"type": "text", "text": "这是什么"},
+            ]}],
+        })
+        self.assertEqual(out["messages"][0]["content"], [
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+            {"type": "text", "text": "这是什么"},
+        ])
+
+    def test_url_source_image(self):
+        out = anth.anthropic_to_openai({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image",
+                 "source": {"type": "url", "url": "https://x/a.png"}},
+            ]}],
+        })
+        self.assertEqual(out["messages"][0]["content"], [
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "https://x/a.png"}},
+        ])
+
+    def test_adjacent_text_segments_merge(self):
+        out = anth.anthropic_to_openai({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "image",
+                 "source": {"type": "base64", "media_type": "image/png",
+                            "data": "QQ=="}},
+                {"type": "text", "text": "b"},
+            ]}],
+        })
+        self.assertEqual(out["messages"][0]["content"], [
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+            {"type": "text", "text": "b"},
+        ])
+
+    def test_text_only_stays_string(self):
+        # 没有图片的消息必须保持历史字符串形态，行为零变化
+        out = anth.anthropic_to_openai({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"},
+            ]}],
+        })
+        self.assertEqual(out["messages"][0]["content"], "a\nb")
+
+    def test_malformed_source_dropped(self):
+        out = anth.anthropic_to_openai({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "file_id", "id": "f1"}},
+                {"type": "text", "text": "hi"},
+            ]}],
+        })
+        # 无可用 source 的图片块跳过，文本回落到字符串形态
+        self.assertEqual(out["messages"][0]["content"], "hi")
+
+    def test_tool_result_image_rides_in_user_message(self):
+        out = anth.anthropic_to_openai({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "read",
+                     "input": {"path": "a.png"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1",
+                     "content": [
+                         {"type": "text", "text": "read ok"},
+                         {"type": "image",
+                          "source": {"type": "base64",
+                                     "media_type": "image/jpeg",
+                                     "data": "Zm9v"}},
+                     ]}]},
+            ],
+        })
+        tool, user = out["messages"][1], out["messages"][2]
+        self.assertEqual(tool, {"role": "tool", "tool_call_id": "tu1",
+                                "content": "read ok"})
+        self.assertEqual(user["role"], "user")
+        self.assertEqual(user["content"], [
+            {"type": "text", "text": "[Image from tool result tu1]"},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/jpeg;base64,Zm9v"}},
+        ])
+
 class TestResponseTranslation(unittest.TestCase):
     def test_text_reasoning_and_tool_calls(self):
         got = anth.openai_to_anthropic({

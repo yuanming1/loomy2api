@@ -36,6 +36,7 @@ DEFAULTS: Dict[str, Any] = {
     # gateway -------------------------------------------------------------
     "api_keys": [],               # [] = no auth; otherwise Bearer / x-api-key
     "panel_password": "",         # 面板登录密码（空 = 面板不需要登录，仅限内网/隧道）
+    "public_base": "",            # 面板生成对外链接时使用的公网基地址
     "default_model": C.DEFAULT_MODEL,
     # 上游 socket 超时（秒）。非流式长任务（超长输出）经常 >20min，
     # 1200s 只够 ~36K token@30tok/s —— 提到 3600s 一小时兜底。
@@ -58,8 +59,8 @@ DEFAULTS: Dict[str, Any] = {
     # stream 全砍成 504（72h 44 次尝试 0 成功）。
     "stream_first_chunk_timeout": 20,
     "stream_open_max_seconds": 180,
-    "stream_idle_timeout": 120,     # 首块/流中无数据判死
-    "stream_ping_interval": 15,     # 下游保活 ping 间隔
+    "stream_idle_timeout": 300,     # 首块/流中无数据判死
+    "stream_ping_interval": 10,     # 下游保活 ping 间隔
     # 估算 prompt 达到此值，chat 流式先发头保活再尝试上游（状态码
     # 恒 200、错误进收尾帧）；小 prompt 如实回状态码。
     "stream_early_flush_min_tokens": 12000,
@@ -91,15 +92,15 @@ DEFAULTS: Dict[str, Any] = {
 
     # 选号 / 冷却 / 粘性（借鉴 workbuddy2api-panel）--------------------------
     "pick_top_n": 5,              # 加权选号的 Top-N 短名单大小
-    "soft_rate_base_seconds": 600,   # 429 软冷却基数（无重置墙钟时指数退避）
-    "soft_rate_max_seconds": 7200,   # 软冷却封顶（2h）
+    "soft_rate_base_seconds": 30,   # 429 软冷却基数（无重置墙钟时指数退避）
+    "soft_rate_max_seconds": 300,   # 自动退避封顶（上游显式 Retry-After 优先）
     "not_found_cooldown_seconds": 60,  # 404 短冷却
     "breaker_threshold": 5,          # 连续 N 次上游 5xx → 熔断
     "breaker_cooldown_seconds": 60,  # 熔断基数（逐次加倍）
     "breaker_cooldown_max_seconds": 1800,
     "sticky_ttl_seconds": 1800,      # 会话粘性 TTL（0 = 关闭）
     "sticky_max_entries": 2000,      # 粘性表容量上限
-    "max_inflight_per_account": 0,   # 单账号在途上限（0 = 不限）
+    "max_inflight_per_account": 1,   # 单账号在途上限（0 = 不限）
     "login_flow_ttl_seconds": 600,   # 跳转登录链接有效期（秒）
     "wechat_browser_timeout": 300,   # 微信扫码浏览器等待超时（秒）
 
@@ -117,6 +118,7 @@ ENV_MAP = {
     "LOOMY_AK_SECRET": "access_key_secret",
     "LOOMY_API_KEYS": "api_keys",
     "LOOMY_PANEL_PASSWORD": "panel_password",
+    "LOOMY_PUBLIC_BASE": "public_base",
     "LOOMY_DEFAULT_MODEL": "default_model",
     "LOOMY_PROXY": "proxy",
     "LOOMY_ACCOUNTS_FILE": "accounts_file",

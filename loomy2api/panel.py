@@ -898,6 +898,9 @@ class Panel:
                 "expires_in": 240}
 
     def _panel_base(self) -> str:
+        public_base = str(self.gw.cfg.get("public_base") or "").strip().rstrip("/")
+        if public_base:
+            return public_base
         host = str(self.gw.cfg.get("host") or "127.0.0.1")
         if host in ("0.0.0.0", "::", ""):
             host = "127.0.0.1"     # 给用户的链接必须能直接打开
