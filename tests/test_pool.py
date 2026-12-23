@@ -324,6 +324,18 @@ class TestSessionLifecycle(unittest.TestCase):
         import stat
         from tests.support import write_accounts
 
+        if os.name == "nt":
+            self.skipTest("Windows 的 os.chmod 无法设置 POSIX 权限位")
+
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s", "password": "pw",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool.save(force=True)
+        mode = stat.S_IMODE(os.stat(self.dir / "accounts.json").st_mode)
+        self.assertEqual(mode, 0o600)
+
         write_accounts(self.dir / "accounts.json", [
             {"name": "a", "session": "s", "password": "pw",
              "expireAt": int(time.time()) + 14 * 86400},
